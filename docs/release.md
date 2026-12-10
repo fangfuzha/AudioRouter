@@ -69,6 +69,26 @@ pushing a `v*` tag and uploads an Inno Setup installer to a GitHub Release.
   该版本只认 `version` / `token` / `disable_annotations` 三个输入，没有
   `fail-on-cache-err`（写了是空转，每轮还会刷一条 `Unexpected input` 警告）。
 
+## 依赖更新机器人
+
+Dependabot（GitHub 原生，公开仓库免 token）每周一 04:00（Asia/Shanghai）
+检查两类依赖：`cargo`（含 `Cargo.lock`）与 `github-actions`
+（`ci.yml` / `release-windows.yml` 里用到的 action）。
+
+- **配置**：`.github/dependabot.yml`。仓库有 295 个 Cargo 依赖，
+  不分组的话 Dependabot 会一个依赖开一个 PR，噪音极大。
+  因此把 patch/minor 归到一个分组，major 保持独立 PR。
+- **自动合并**：`.github/workflows/dependabot-auto-merge.yml`。
+  只有带 `auto-merge-safe` 标签的 PR 会被自动处理 —— 该标签只由
+  patch/minor 分组打上，major PR 没有这个标签，一律走人工评审。
+  工作流会**等 CI 通过后**才 squash 合并：`main` 没有分支保护、
+  没有 required checks，GitHub 自带的 auto-merge 会不等 CI 直接合。
+- **`windows*` 被排除在自动合并之外**：Cargo 的 0.x 语义下 minor 升级
+  是破坏性变更（`windows` 0.62 → 0.63 会改 API），但 Dependabot 把它
+  归为 minor，放进自动合并组就等于让机器人自动引入破坏性升级。
+  `windows-reactor` / `windows-reactor-setup` 是 pin 了 rev 的 git
+  依赖，也不该由机器人随手改。
+
 ## 更新检查的镜像回退
 
 - **Update check uses mirror fallbacks**: the GitHub API and release assets

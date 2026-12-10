@@ -134,6 +134,6 @@ CI 不再单独跑 `cargo check`：`cargo clippy --all-targets` 已经覆盖同�
 | [docs/packaging.md](docs/packaging.md) | 坏包根因与修法、自包含 / 框架依赖两种部署模式与两条独立的更新路径、WindowsAppRuntime 版本钉死、打包脚本用法 |
 | [docs/ui-winui.md](docs/ui-winui.md) | WinUI 3 界面的设计现状与改动记录：侧边栏、主页、设置页、托盘、首次启动语言、子类化崩溃 |
 | [docs/audio.md](docs/audio.md) | WASAPI 缓冲单位与直通路径、热路径分配、内存占用基线 |
-| [docs/release.md](docs/release.md) | 发版流程、CI 工作流与编译缓存、更新检查的镜像回退 |
+| [docs/release.md](docs/release.md) | 发版流程、CI 工作流与编译缓存、依赖更新机器人（Dependabot）、更新检查的镜像回退 |
 | [docs/roadmap.md](docs/roadmap.md) | 长期待办与已知缺口（`TODO.md` 之外的项目） |
 | [docs/history.md](docs/history.md) | 历史重构记录（2026-08-21 那一轮重构的细节，多数已被后续版本覆盖） |

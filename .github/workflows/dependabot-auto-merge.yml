@@ -1,0 +1,112 @@
+name: Dependabot Auto-Merge
+
+# 只处理 Dependabot 自己开的、且带 auto-merge-safe 标签的 PR。
+# 该标签只由 dependabot.yml 里的 patch/minor 分组打上 —— major 更新
+# 不在分组内，没有这个标签，因此永远走人工评审。
+#
+# 用 pull_request_target 而不是 pull_request：前者拿到的是 base 分支的
+# 代码和仓库级 token，且这里只调 API、不 checkout PR 代码，
+# 避免在带写权限的上下文里执行 PR 里的任何内容。
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# 同一个 PR 的重复触发只保留最新一次
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: auto-merge patch/minor updates
+    # 必须同时满足：作者是 Dependabot + 打了 auto-merge-safe 标签
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      contains(github.event.pull_request.labels.*.name, 'auto-merge-safe')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+    steps:
+      - name: Wait for CI, then squash-merge
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          # 本仓库 main 分支没有分支保护、没有 required checks，
+          # 所以 GitHub 自带的 auto-merge 会立刻合并、不等 CI。
+          # 这里自己轮询 PR 的检查状态：全绿才 squash 合并。
+          #
+          #   - 还没有 check          -> 继续等（PR 刚开，CI 可能还没起跑）
+          #   - 有 check 还在跑        -> 继续等
+          #   - 有 check 失败          -> 立刻放弃，留给人工
+          #   - 全部通过且 PR 仍开着  -> squash 合并
+          deadline=$(( $(date +%s) + 45*60 ))
+          while true; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::notice::等待 CI 超时，不自动合并，留给人工处理。"
+              exit 0
+            fi
+
+            # PR 已关闭，或 HEAD 已经变了（标签事件后又推了新 commit）：
+            # 后者交给新一轮触发处理，避免合到过期的提交上。
+            state=$(gh pr view "$PR" --json state,headRefOid \
+                    --jq '"\(.state) \(.headRefOid)"' 2>/dev/null || echo "closed ")
+            read -r pr_state head_sha <<<"$state"
+            if [ "$pr_state" != "open" ]; then
+              echo "PR 状态为 '$pr_state'，无需合并。"
+              exit 0
+            fi
+            if [ "$head_sha" != "$HEAD_SHA" ]; then
+              echo "HEAD 已变为 $head_sha，与本次触发的 $HEAD_SHA 不同，放弃本次合并。"
+              exit 0
+            fi
+
+            # gh pr checks 比 REST check-runs 更稳：它按 PR 维度列出检查，
+            # 能正确关联到 PR 上跑的 CI（含 merge commit 语义）。
+            # 没有检查时 gh 返回非 0 且输出为空 -> 当作"还在等"。
+            # 注意：gh pr checks 在"有检查未完成"时也会返回非 0，
+            # 所以这里不能用 `|| checks=""`，否则会把 pending 状态一起丢掉。
+            checks=$(gh pr checks "$PR" --json name,bucket 2>/dev/null || true)
+            if [ -z "$checks" ] || [ "$(echo "$checks" | grep -c '"name"')" -eq 0 ]; then
+              echo "尚无检查结果，继续等待..."
+              sleep 20
+              continue
+            fi
+
+            # 排除本工作流自己：pull_request_target 的检查挂在 base 分支上，
+            # 但仍有可能出现在 PR 的检查列表里，不排除会自己等自己。
+            failed=$(echo "$checks" | jq -r '.[] | select(.workflow != "Dependabot Auto-Merge") | select(.bucket=="fail" or .bucket=="cancel") | "\(.name) (\(.bucket))"')
+            if [ -n "$failed" ]; then
+              echo "::warning::以下检查未通过，不自动合并："
+              printf '%s\n' "$failed"
+              exit 0
+            fi
+
+            pending=$(echo "$checks" | jq -r '.[] | select(.workflow != "Dependabot Auto-Merge") | select(.bucket=="pending" or .bucket=="skipping") | .name')
+            if [ -n "$pending" ]; then
+              echo "仍在运行：$pending"
+              sleep 20
+              continue
+            fi
+
+            total=$(echo "$checks" | jq -r '[.[] | select(.workflow != "Dependabot Auto-Merge")] | length')
+            if [ "$total" -eq 0 ]; then
+              echo "尚未看到 CI 检查结果，继续等待..."
+              sleep 20
+              continue
+            fi
+
+            echo "全部检查通过，执行 squash 合并。"
+            gh pr merge "$PR" --squash --delete-branch
+            exit 0
+          done
