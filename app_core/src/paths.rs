@@ -5,13 +5,21 @@
 
 use std::path::PathBuf;
 
-/// 配置目录：`%LOCALAPPDATA%\AudioRouter`（找不到时退回 %APPDATA%）。
+/// 应用的唯一标识：GitHub 仓库地址的反向域名写法。
+///
+/// 目录名、注册表键、开机自启项都用它，避免和同名软件（另一个
+/// AudioRouter）互相踩踏。**改它等于换身份**：必须同步修改
+/// `installer/AudioRouter.iss` 里的安装目录与 [Code] 删除清单。
+pub const APP_ID: &str = "io.github.fangfuzha.AudioRouter";
+
+/// 配置目录：`%LOCALAPPDATA%\io.github.fangfuzha.AudioRouter`
+/// （找不到时退回 %APPDATA%）。
 pub fn app_config_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("AudioRouter")
+        .join(APP_ID)
 }
 
 /// 资源文件路径。兼容多种运行场景：

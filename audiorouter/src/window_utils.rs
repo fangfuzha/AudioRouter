@@ -1,14 +1,20 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use app_core::window_placement::WindowRect;
 use parking_lot::Mutex;
 use windows_reactor::WindowPlacement;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, S_OK, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetFocus, GetKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcW, DefWindowProcW, EnumWindows, FlashWindowEx,
@@ -18,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FLASHWINFO, FLASHW_ALL, GWLP_WNDPROC, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_KEYUP, WM_NCDESTROY, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_KEYUP, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// `SC_KEYMENU`：Alt（或 F10）触发的系统菜单命令。
@@ -156,12 +162,41 @@ pub enum CaptureResult {
     NeedsModifier,
 }
 
+/// 键盘快捷键触发的导航动作（窗口过程 → UI 组件）。
+///
+/// 窗口过程跑在 UI 线程上，但导航状态属于组件；这里只把「用户按了哪个
+/// 快捷键」翻译成动作，组件收到后再决定怎么改状态，沿用 CAPTURE_LISTENER
+/// 的「窗口过程只回调、不碰 UI 状态」模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavShortcut {
+    /// Ctrl+, ：打开设置页。
+    OpenSettings,
+    /// Esc：从设置页返回。
+    Back,
+}
+
 /// 是否处于「等待用户按下组合键」的捕获状态。
 static HOTKEY_CAPTURE_ARMED: AtomicBool = AtomicBool::new(false);
 /// 捕获结果：由窗口过程写入，UI 线程取走。
 static CAPTURE_RESULT: Mutex<Option<CaptureResult>> = Mutex::new(None);
 /// 捕获到快捷键后的回调（用来请求一次 UI 重绘）。
 static CAPTURE_LISTENER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+/// 系统主题变化时的回调（用来请求一次 UI 重绘）。
+///
+/// `WM_SETTINGCHANGE` 在窗口过程（UI 线程）里到达，重绘请求必须交回组件线程，
+/// 所以沿用 CAPTURE_LISTENER 的做法：窗口过程只负责调用回调，不直接碰 UI 状态。
+static THEME_LISTENER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+/// 导航快捷键的回调类型：只在 UI 线程上调用，因此不要求 Send + Sync。
+type NavListener = Rc<dyn Fn(NavShortcut)>;
+
+// 导航快捷键（Ctrl+, / Esc）的回调：窗口过程收到按键后交给组件处理。
+//
+// 与上面两个监听器不同，这里用 thread_local 而不是 static Mutex：回调
+// 捕获的 LocalSender 不是 Send + Sync，放不进全局静态量。窗口过程与
+// 组件都跑在 UI 线程上，按线程保存即可满足同样的通信需求。
+thread_local! {
+    static NAV_LISTENER: RefCell<Option<NavListener>> = const { RefCell::new(None) };
+}
 /// 录制期间安装的低级键盘钩子句柄（0 表示没装）。
 static CAPTURE_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// 录制期间自己累计的修饰键状态。
@@ -223,6 +258,55 @@ fn find_hwnd() -> Option<HWND> {
     }
 }
 
+/// 配置里的 backdrop → DWM 系统背景材质（DWMWA_SYSTEMBACKDROP_TYPE 的取值）。
+///
+/// 纯函数：只查表，三个变体各一条断言在单测里覆盖。WinUI 的
+/// WindowVisuals.backdrop 只作用于**内容区**，标题栏由 DWM 绘制、两套枚举
+/// 各走各的，映射错了标题栏就会和内容区对不上。
+pub fn backdrop_dwm_value(backdrop: config::config::Backdrop) -> i32 {
+    match backdrop {
+        config::config::Backdrop::Mica => DWMSBT_MAINWINDOW,
+        config::config::Backdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
+        config::config::Backdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+    }
+}
+
+/// 把标题栏材质同步为指定 backdrop。
+///
+/// WinUI 的 backdrop 声明只覆盖内容区，标题栏材质由 DWM 按窗口创建时的
+/// 默认值（Mica）绘制、不会跟着内容区变——这就是「切换 backdrop 后标题栏
+/// 一直停在 Mica」的根因。这里显式调 DwmSetWindowAttribute
+/// （DWMWA_SYSTEMBACKDROP_TYPE）把标题栏一起改掉。
+///
+/// 返回值：窗口存在并已下发（无论 DWM 成败）→ true；窗口还没创建
+/// （托盘模式下可能压根没起窗口）→ false，由调用方稍后重试。
+/// DWM 失败（Windows 10 不支持属性 38、窗口尚未初始化完）只记一条
+/// log::debug!，绝不 panic——标题栏材质是锦上添花，不能拖累启动。
+pub fn apply_titlebar_backdrop(backdrop: config::config::Backdrop) -> bool {
+    let Some(hwnd) = find_hwnd() else {
+        // 窗口尚未创建：安静跳过，等窗口就绪后由调用方重试。
+        return false;
+    };
+    let value = backdrop_dwm_value(backdrop);
+    // SAFETY: DwmSetWindowAttribute 是 dwmapi 的属性写入；value 是本函数栈上的
+    // i32，属性 38 要求按 4 字节传取值，与 size_of::<i32>() 一致。
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &value as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if result != S_OK {
+        // Windows 10（build < 22621）不支持属性 38，或窗口尚未完成初始化：
+        // 属预期内的环境差异，记日志后照常返回。
+        log::debug!("DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) failed: {result:#x}");
+    }
+    // 成败都算「已尝试」：返回 true 让调用方停止重试，避免逐帧刷 dwmapi。
+    true
+}
+
 unsafe extern "system" fn subclass_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -251,6 +335,18 @@ unsafe extern "system" fn subclass_wndproc(
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
+
+        // 系统深浅色主题切换：Windows 在设置里改主题时广播 WM_SETTINGCHANGE，
+        // lParam 是变化区域名。「ImmersiveColorSet」才代表颜色/主题变化，
+        // 其它区域（字体、区域设置等）与主题无关，不该触发重绘。
+        // 这里只通知，不吞消息：让原始窗口过程照常处理。
+        if msg == WM_SETTINGCHANGE {
+            if let Some(area) = setting_change_area(lparam) {
+                if area.eq_ignore_ascii_case("ImmersiveColorSet") {
+                    notify_theme_listener();
+                }
+            }
+        }
     }
 
     // 快捷键捕获：录制期间拦截所有按键，翻译成 Ctrl+Alt+M 这样的字符串。
@@ -269,6 +365,23 @@ unsafe extern "system" fn subclass_wndproc(
             let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
             if ctrl_down {
                 close_window();
+                return 0;
+            }
+        }
+
+        // Ctrl+, 打开设置页；Esc 从设置页返回。
+        //
+        // Esc 在这里吞掉是安全的：下拉框 / 弹出层打开时焦点在独立的 popup
+        // 窗口上，主窗口收不到该键；热键录制期间的 Esc 也已经在上面的
+        // capture 分支处理并返回，轮不到这里。
+        if msg == WM_KEYDOWN {
+            let key = wparam as u32;
+            if key == VK_OEM_COMMA as u32 && unsafe { GetKeyState(VK_CONTROL as i32) < 0 } {
+                notify_nav_listener(NavShortcut::OpenSettings);
+                return 0;
+            }
+            if key == VK_ESCAPE as u32 {
+                notify_nav_listener(NavShortcut::Back);
                 return 0;
             }
         }
@@ -645,6 +758,46 @@ pub fn set_capture_listener(listener: Arc<dyn Fn() + Send + Sync>) {
     *CAPTURE_LISTENER.lock() = Some(listener);
 }
 
+/// 注册主题回调：系统深浅色变化时调用，用来请求一次 UI 重绘。
+pub fn set_theme_listener(listener: Arc<dyn Fn() + Send + Sync>) {
+    *THEME_LISTENER.lock() = Some(listener);
+}
+
+/// 注册导航快捷键回调：窗口过程收到 Ctrl+, / Esc 时调用。
+///
+/// 回调只在 UI 线程上调用，因此不要求 Send + Sync（见 NAV_LISTENER）。
+pub fn set_nav_listener(listener: NavListener) {
+    NAV_LISTENER.with(|slot| *slot.borrow_mut() = Some(listener));
+}
+
+/// 读取 `WM_SETTINGCHANGE` 的 lParam（变化区域名的宽字符串）。
+///
+/// lParam 可能是 null（有些广播不带区域名），指针也可能指向无效字符串，
+/// 因此限制最大读取长度，避免坏指针导致无限读。返回 None 表示没有区域名。
+fn setting_change_area(lparam: LPARAM) -> Option<String> {
+    if lparam == 0 {
+        return None;
+    }
+    const MAX_LEN: usize = 64;
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    // SAFETY: 系统保证 WM_SETTINGCHANGE 的 lParam 是 null 结尾的宽字符串；
+    // 上限 MAX_LEN 兜底，最多读到上限为止。
+    while len < MAX_LEN {
+        let ch = unsafe { *ptr.add(len) };
+        if ch == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: 上面已确认前 len 个 u16 可读（逐字读到 null 或上限）。
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
 /// 窗口过程里的按键处理：返回 `Some(0)` 表示这个按键已被吞掉。
 fn handle_capture_key(vk: u32) -> Option<LRESULT> {
     if !HOTKEY_CAPTURE_ARMED.load(Ordering::SeqCst) {
@@ -714,6 +867,25 @@ fn notify_capture_listener() {
     let listener = CAPTURE_LISTENER.lock().clone();
     if let Some(listener) = listener {
         listener();
+    }
+}
+
+/// 通知 UI：系统主题有变化，需要重绘。
+fn notify_theme_listener() {
+    let listener = THEME_LISTENER.lock().clone();
+    if let Some(listener) = listener {
+        listener();
+    }
+}
+
+/// 通知 UI：用户按下了导航快捷键。
+///
+/// 先取出回调再调用，避免持着 RefCell 借用执行组件代码（回调里可能再次
+/// 触发 set_nav_listener 之类的重入）。
+fn notify_nav_listener(action: NavShortcut) {
+    let listener = NAV_LISTENER.with(|slot| slot.borrow().clone());
+    if let Some(listener) = listener {
+        listener(action);
     }
 }
 
@@ -936,6 +1108,40 @@ mod tests {
 
             DestroyWindow(hwnd);
         }
+    }
+
+    /// backdrop → DWM 系统背景材质的映射必须覆盖全部三个变体。
+    ///
+    /// 标题栏材质（dwmapi 的 DWMSBT_*）与 WinUI 内容区 backdrop 是两套枚举，
+    /// 映射错了标题栏就会和内容区对不上（例如配置 Acrylic 却显示 Mica）。
+    #[test]
+    fn backdrop_dwm_value_maps_every_variant() {
+        use config::config::Backdrop;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+        };
+
+        assert_eq!(backdrop_dwm_value(Backdrop::Mica), DWMSBT_MAINWINDOW);
+        assert_eq!(backdrop_dwm_value(Backdrop::MicaAlt), DWMSBT_TABBEDWINDOW);
+        assert_eq!(
+            backdrop_dwm_value(Backdrop::Acrylic),
+            DWMSBT_TRANSIENTWINDOW
+        );
+    }
+
+    /// WM_SETTINGCHANGE 的 lParam 解析：正常区域名读出原字符串，
+    /// null 指针与空串都视为「没有区域名」。
+    #[test]
+    fn setting_change_area_parses_area_name() {
+        let buf: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        assert_eq!(
+            setting_change_area(buf.as_ptr() as isize).as_deref(),
+            Some("ImmersiveColorSet")
+        );
+
+        let empty: Vec<u16> = vec![0];
+        assert_eq!(setting_change_area(empty.as_ptr() as isize), None);
+        assert_eq!(setting_change_area(0), None);
     }
 
     /// 不同窗口各自记着自己的原始窗口过程，互不干扰。

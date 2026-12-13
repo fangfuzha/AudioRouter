@@ -63,7 +63,7 @@ CI 在 `windows-latest` 上跑 `lint` 与 `test` 两个并行 job（外加 `size
 
 ## 调试技巧
 
-- **release 模式日志**：`%LOCALAPPDATA%\AudioRouter\logs\AudioRouter.log`，
+- **release 模式日志**：`%LOCALAPPDATA%\io.github.fangfuzha.AudioRouter\logs\AudioRouter.log`，
   日志过长会自动 rotate 到 `.old`。
 - **dev 模式日志**：直接走 stderr（因为有控制台）。
 - **音频路由卡死**：log 里搜 `invalidated` / `Restart attempt`，通常意味着

@@ -247,25 +247,26 @@ pub fn main_app(root: &RootComponent, context: &mut ViewContext<RootComponent>) 
         home_page(root, context)
     };
 
-    NavigationView::new()
-        .menu_items(menu_items)
-        // 设置入口：框架内置的 SettingsItem（标题与图标由框架按系统语言给出）。
-        // 旧版用的就是它，这里保持一致。
-        .is_settings_visible(true)
-        .pane_display_mode(NavigationViewPaneDisplayMode::Left)
-        .open_pane_length(open_pane_length)
-        .is_pane_open(root.nav_expanded)
-        .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
-        .on_selected_tag_changed(
-            context.callback(|tag: Option<Rc<str>>| {
+    let nav: View =
+        NavigationView::new()
+            .menu_items(menu_items)
+            // 设置入口：框架内置的 SettingsItem（标题与图标由框架按系统语言给出）。
+            // 旧版用的就是它，这里保持一致。
+            .is_settings_visible(true)
+            .pane_display_mode(NavigationViewPaneDisplayMode::Left)
+            .open_pane_length(open_pane_length)
+            .is_pane_open(root.nav_expanded)
+            .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+            .on_selected_tag_changed(context.callback(|tag: Option<Rc<str>>| {
                 RootMessage::NavSelected(tag.map(|t| t.to_string()))
-            }),
-        )
-        .on_is_pane_open_changed(
-            context.callback(|open: bool| RootMessage::NavPaneOpenChanged(open)),
-        )
-        .content(body)
-        .into()
+            }))
+            .on_is_pane_open_changed(
+                context.callback(|open: bool| RootMessage::NavPaneOpenChanged(open)),
+            )
+            .content(body)
+            .into();
+
+    nav
 }
 
 /// 首页：源设备选择 + 输出设备列表 + 启停。
@@ -670,11 +671,7 @@ fn settings_page(root: &RootComponent, context: &mut ViewContext<RootComponent>)
             ThemeChoice::Light => 1,
             ThemeChoice::Dark => 2,
         };
-        let backdrop_idx = match draft.backdrop {
-            config::config::Backdrop::Mica => 0,
-            config::config::Backdrop::MicaAlt => 1,
-            config::config::Backdrop::Acrylic => 2,
-        };
+        let backdrop_idx = draft.backdrop.index();
         (
             draft.start_with_windows,
             draft.minimized,
@@ -695,11 +692,18 @@ fn settings_page(root: &RootComponent, context: &mut ViewContext<RootComponent>)
         i18n.t("ThemeLight").to_string(),
         i18n.t("ThemeDark").to_string(),
     ];
-    let backdrop_items = vec![
-        i18n.t("BackdropMica").to_string(),
-        i18n.t("BackdropMicaAlt").to_string(),
-        i18n.t("BackdropAcrylic").to_string(),
-    ];
+    // 由 Backdrop::ALL 生成，顺序与「序号 → 枚举」的映射天然一致。
+    let backdrop_items: Vec<String> = config::config::Backdrop::ALL
+        .iter()
+        .map(|backdrop| {
+            let key = match backdrop {
+                config::config::Backdrop::Mica => "BackdropMica",
+                config::config::Backdrop::MicaAlt => "BackdropMicaAlt",
+                config::config::Backdrop::Acrylic => "BackdropAcrylic",
+            };
+            i18n.t(key).to_string()
+        })
+        .collect();
 
     // 快捷键录制：点「录制」进入捕获状态，之后直接按下组合键即可。
     let capturing = window_utils::hotkey_capture_active();
@@ -790,83 +794,93 @@ fn settings_page(root: &RootComponent, context: &mut ViewContext<RootComponent>)
                 StackPanel::new()
                     .orientation(Orientation::Vertical)
                     .spacing(14.0)
-                    .children((
-                        option_check_box(
-                            context,
-                            DraftFlag::StartWithWindows,
-                            start_with_windows,
-                            i18n.t("StartWithWindows"),
-                        ),
-                        option_check_box(
-                            context,
-                            DraftFlag::Minimized,
-                            start_minimized,
-                            i18n.t("StartMinimized"),
-                        ),
-                        option_check_box(
-                            context,
-                            DraftFlag::AutoRoute,
-                            auto_route,
-                            i18n.t("AutoRoute"),
-                        ),
-                        option_check_box(
-                            context,
-                            DraftFlag::CloseToTray,
-                            close_to_tray,
-                            i18n.t("CloseToTray"),
-                        ),
-                        option_check_box(
-                            context,
-                            DraftFlag::AutoUpdateCheck,
-                            auto_update_check,
-                            i18n.t("AutoUpdateCheck"),
-                        ),
-                        StackPanel::new()
-                            .orientation(Orientation::Vertical)
-                            .spacing(4.0)
-                            .children((
-                                TextBlock::new()
-                                    .text(i18n.t("GlobalHotkey"))
-                                    .font_weight(FontWeight::BOLD),
-                                Grid::new()
-                                    .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                                    .column_spacing(8.0)
-                                    .children((
-                                        hotkey_textbox.grid_column(0),
-                                        record_button.grid_column(1),
-                                        clear_button.grid_column(2),
-                                    )),
-                                TextBlock::new()
-                                    .text(&hotkey_hint)
-                                    .font_size(12.0)
-                                    .opacity(0.7),
-                            )),
-                        labeled_combo(
-                            context,
-                            i18n.t("Language"),
-                            lang_items,
-                            lang_index,
-                            RootMessage::SetDraftLanguage,
-                        ),
-                        labeled_combo(
-                            context,
-                            i18n.t("Theme"),
-                            theme_items,
-                            theme_index,
-                            |index| match index {
-                                1 => RootMessage::SetThemeChoice(ThemeChoice::Light),
-                                2 => RootMessage::SetThemeChoice(ThemeChoice::Dark),
-                                _ => RootMessage::SetThemeChoice(ThemeChoice::FollowSystem),
-                            },
-                        ),
-                        labeled_combo(
-                            context,
-                            i18n.t("Backdrop"),
-                            backdrop_items,
-                            backdrop_index,
-                            RootMessage::SetDraftBackdrop,
-                        ),
-                    )),
+                    .children({
+                        // 用 Vec 而不是固定元组：亚克力色调的两项是按条件插入的，
+                        // 元组做不到「不显示时不留下空节点与多余间距」。
+                        let children: Vec<View> = vec![
+                            option_check_box(
+                                context,
+                                DraftFlag::StartWithWindows,
+                                start_with_windows,
+                                i18n.t("StartWithWindows"),
+                            ),
+                            option_check_box(
+                                context,
+                                DraftFlag::Minimized,
+                                start_minimized,
+                                i18n.t("StartMinimized"),
+                            ),
+                            option_check_box(
+                                context,
+                                DraftFlag::AutoRoute,
+                                auto_route,
+                                i18n.t("AutoRoute"),
+                            ),
+                            option_check_box(
+                                context,
+                                DraftFlag::CloseToTray,
+                                close_to_tray,
+                                i18n.t("CloseToTray"),
+                            ),
+                            option_check_box(
+                                context,
+                                DraftFlag::AutoUpdateCheck,
+                                auto_update_check,
+                                i18n.t("AutoUpdateCheck"),
+                            ),
+                            StackPanel::new()
+                                .orientation(Orientation::Vertical)
+                                .spacing(4.0)
+                                .children((
+                                    TextBlock::new()
+                                        .text(i18n.t("GlobalHotkey"))
+                                        .font_weight(FontWeight::BOLD),
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::STAR,
+                                            GridLength::Auto,
+                                            GridLength::Auto,
+                                        ])
+                                        .column_spacing(8.0)
+                                        .children((
+                                            hotkey_textbox.grid_column(0),
+                                            record_button.grid_column(1),
+                                            clear_button.grid_column(2),
+                                        )),
+                                    TextBlock::new()
+                                        .text(&hotkey_hint)
+                                        .font_size(12.0)
+                                        .opacity(0.7),
+                                ))
+                                .into(),
+                            labeled_combo(
+                                context,
+                                i18n.t("Language"),
+                                lang_items,
+                                lang_index,
+                                RootMessage::SetDraftLanguage,
+                            ),
+                            labeled_combo(
+                                context,
+                                i18n.t("Theme"),
+                                theme_items,
+                                theme_index,
+                                |index| match index {
+                                    1 => RootMessage::SetThemeChoice(ThemeChoice::Light),
+                                    2 => RootMessage::SetThemeChoice(ThemeChoice::Dark),
+                                    _ => RootMessage::SetThemeChoice(ThemeChoice::FollowSystem),
+                                },
+                            ),
+                            labeled_combo(
+                                context,
+                                i18n.t("Backdrop"),
+                                backdrop_items,
+                                backdrop_index,
+                                RootMessage::SetDraftBackdrop,
+                            ),
+                        ];
+                        children
+                    }),
             )
     };
     page.push(keyed("settings.general", general_card));

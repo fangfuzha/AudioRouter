@@ -3,6 +3,16 @@
 > 侧边栏、主页、设置页、托盘、首次启动语言，以及一次把进程打挂的崩溃。
 > 原则性的约束见 [invariants.md](invariants.md)。
 
+## 2026-12-13：动态跟随系统深浅色主题
+
+- **运行中跟随系统主题**：设置里选「跟随系统」时，系统切换深浅色后窗口
+  立即跟着变；启动时的一次性检测不够。主窗口子类化过程处理
+  `WM_SETTINGCHANGE`，只有 lParam 区域名为 `ImmersiveColorSet`（大小写
+  不敏感）才代表颜色/主题变化，通过 `THEME_LISTENER` 回调请求一次重绘；
+  `RootMessage::Refresh` 在「跟随系统」下重算 `effective_theme`，手选
+  浅色/深色的用户选择不受系统设置影响。主题映射拆出纯函数
+  `theme_for_system(choice, system_is_dark)` 便于单测。
+
 ## 2026-12-11：多余实现清理（零行为变更）
 
 - **text_metrics.rs 去掉 GDI 兜底**：DirectWrite 主路径稳定后 GDI

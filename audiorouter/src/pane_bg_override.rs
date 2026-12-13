@@ -1,11 +1,16 @@
-//! 覆盖 NavigationView Pane 背景的 XAML 资源。
+//! 覆盖 NavigationView Pane 与内容区背景的 XAML 资源。
 //!
-//! WinUI 3 的 `XamlControlsResources` 提供的 `NavigationViewPaneBackground` brush
-//! 引用系统级颜色(`{ThemeResource SystemColorWindowColor}`),不响应
-//! `FrameworkElement.RequestedTheme`。要让 Pane 背景跟随应用主题,我们在应用启动
-//! 早期向 `Application.Resources.MergedDictionaries` 插入一个自定义
-//! ResourceDictionary(用 `XamlReader::Load` 从 XAML 解析),覆盖该 brush 为
-//! 响应元素级主题的 ThemeDictionaries 形式。
+//! 1. Pane 背景：WinUI 3 的 `XamlControlsResources` 提供的
+//!    `NavigationViewPaneBackground` brush 引用系统级颜色
+//!    (`{ThemeResource SystemColorWindowColor}`),不响应
+//!    `FrameworkElement.RequestedTheme`。要让 Pane 背景跟随应用主题,我们在应用
+//!    启动早期向 `Application.Resources.MergedDictionaries` 插入一个自定义
+//!    ResourceDictionary(用 `XamlReader::Load` 从 XAML 解析),覆盖该 brush 为
+//!    响应元素级主题的 ThemeDictionaries 形式。
+//! 2. 内容区背景：NavigationView 模板里承载 Content 的 Grid 用的是
+//!    `{ThemeResource NavigationViewContentBackground}`（默认
+//!    `LayerFillColorDefaultBrush`，不透明），它会把窗口的 Mica / 亚克力材质整个盖住，
+//!    导致只有标题栏能透出材质。这里一并覆盖为 `Transparent`，让内容区也能透析。
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -37,14 +42,21 @@ const PANE_BG_XAML: &str = r##"<ResourceDictionary
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Light">
-            <SolidColorBrush x:Key="NavigationViewPaneBackground" Color="#F3F3F3"/>
-            <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="#F3F3F3"/>
-            <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="#F3F3F3"/>
+            <!-- 全透明：侧栏与标题栏保持一致，都直接显示窗口的系统材质，
+                 不叠加应用自己的色调（原先的不透明主题色会把材质整个盖住）。 -->
+            <SolidColorBrush x:Key="NavigationViewPaneBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
+            <!-- 内容区透明：否则 NavigationView 自己的背景会把窗口材质盖住。 -->
+            <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent"/>
         </ResourceDictionary>
         <ResourceDictionary x:Key="Dark">
-            <SolidColorBrush x:Key="NavigationViewPaneBackground" Color="#1F1F1F"/>
-            <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="#1F1F1F"/>
-            <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="#1F1F1F"/>
+            <SolidColorBrush x:Key="NavigationViewPaneBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent"/>
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
 </ResourceDictionary>"##;

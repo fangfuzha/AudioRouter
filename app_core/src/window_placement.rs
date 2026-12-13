@@ -16,7 +16,9 @@ use windows::Win32::System::Registry::{
 };
 
 /// 注册表子键路径。
-const SUB_KEY: &str = "SOFTWARE\\AudioRouter";
+// 与 `paths::APP_ID` 保持一致：HKCU\SOFTWARE\io.github.fangfuzha.AudioRouter。
+// 用反向域名避免和同名软件的键碰撞。
+const SUB_KEY: &str = "SOFTWARE\\io.github.fangfuzha.AudioRouter";
 /// 注册表值名。
 const VALUE_NAME: &str = "WindowPlacement";
 

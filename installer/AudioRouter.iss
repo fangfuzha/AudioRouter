@@ -4,6 +4,10 @@
 #define MyAppName "AudioRouter"
 #define MyAppPublisher "AudioRouter"
 #define MyAppExeName "AudioRouter.exe"
+; 应用标识（GitHub 仓库地址的反向域名写法）：安装目录、数据目录、
+; 注册表键与开机自启项都用它，避免和同名软件碰撞。
+; 必须与 app_core/src/paths.rs 的 APP_ID 保持一致。
+#define MyAppIdentity "io.github.fangfuzha.AudioRouter"
 #define MyAppId "{{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"
 
 #ifndef MyAppVersion
@@ -61,7 +65,7 @@ AppId={#MyAppId}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={autopf}\{#MyAppIdentity}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=Output
@@ -156,20 +160,22 @@ begin
   if (CurUninstallStep = usPostUninstall) and DeleteUserDataCheckBox.Checked then
   begin
     { 数据目录：settings.toml、logs、cache 都在这里（app_core/src/paths.rs 的
-      app_config_dir() 优先 LOCALAPPDATA、退回 APPDATA）。 }
-    DelTree(ExpandConstant('{localappdata}\AudioRouter'), True, True, True);
+      app_config_dir() 优先 LOCALAPPDATA、退回 APPDATA）。
+      旧版目录 %LOCALAPPDATA%\AudioRouter 不在这里删除：新版已不再使用它，
+      而删除有误伤同名软件数据的风险。 }
+    DelTree(ExpandConstant('{localappdata}\{#MyAppIdentity}'), True, True, True);
     { APPDATA 回退路径，目录不存在时 DelTree 是无害 no-op。 }
-    DelTree(ExpandConstant('{userappdata}\AudioRouter'), True, True, True);
+    DelTree(ExpandConstant('{userappdata}\{#MyAppIdentity}'), True, True, True);
     { 开机自启注册表值由应用运行时自建，Inno Setup 不会自动清；
       值不存在时 RegDeleteValue 返回 False，无害。 }
-    RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'AudioRouter');
-    { 窗口位置记忆键：HKCU\SOFTWARE\AudioRouter（app_core/src/window_placement.rs
-      的 SUB_KEY）。RegDeleteKeyIncludingSubkeys 删整个键（含子键），
-      键不存在时返回 False，无害。 }
-    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'SOFTWARE\AudioRouter');
-    { 更新下载残留：%TEMP%\AudioRouter-Updates\（应用启动时也会自清，
-      这里连临时目录一并删干净）。DelTree 对不存在的目录是无害 no-op。 }
-    DelTree(ExpandConstant('{temp}\AudioRouter-Updates'), True, True, True);
+    RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', '{#MyAppIdentity}');
+    { 窗口位置记忆键：HKCU\SOFTWARE\io.github.fangfuzha.AudioRouter
+      （app_core/src/window_placement.rs 的 SUB_KEY）。RegDeleteKeyIncludingSubkeys
+      删整个键（含子键），键不存在时返回 False，无害。 }
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'SOFTWARE\{#MyAppIdentity}');
+    { 更新下载残留：%TEMP%\io.github.fangfuzha.AudioRouter-Updates\（应用启动时
+      也会自清，这里连临时目录一并删干净）。DelTree 对不存在的目录是无害 no-op。 }
+    DelTree(ExpandConstant('{temp}\{#MyAppIdentity}-Updates'), True, True, True);
   end;
 end;
 

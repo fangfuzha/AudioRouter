@@ -10,6 +10,7 @@
 //! - `update()` 里做状态与控制器改动，随后框架自动重新渲染；
 //! - 后台线程（服务推送、试听、更新检查）通过 `RenderSignal` 请求重绘。
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -141,6 +142,7 @@ pub enum RootMessage {
     SetDraftLanguage(usize),
     /// 设置页：修改 backdrop。
     SetDraftBackdrop(usize),
+
     /// 设置页：开始检查更新。
     StartUpdateCheck,
     /// 设置页：开始下载更新。
@@ -152,6 +154,8 @@ pub enum RootMessage {
     Refresh,
     /// GitHub 项点开后把侧栏选中项弹回原处。
     GitHubRevert,
+    /// 窗口过程里的键盘快捷键（Ctrl+, / Esc）触发的导航动作。
+    NavShortcut(window_utils::NavShortcut),
 }
 
 pub const NAV_TAG_HOME: &str = "home";
@@ -187,6 +191,8 @@ pub struct RootComponent {
     pub(crate) nav_expanded: bool,
     /// 当前选中的导航项 tag。
     pub(crate) nav_selected: String,
+    /// 进入设置页之前所在的页面：Esc 返回时用它。
+    nav_before_settings: String,
     /// 设置页的内联错误提示（保存失败 / 热键被占用等）。
     pub(crate) settings_error: Option<String>,
     /// 快捷键录制提示（例如「至少要包含一个修饰键」）。
@@ -214,6 +220,12 @@ pub struct RootComponent {
     pub(crate) initial_placement: Option<WindowPlacement>,
     /// 是否已经记录过一次「位置已恢复」，避免每次框架回报都打日志。
     placement_logged: bool,
+    /// 标题栏材质是否已同步成功。
+    ///
+    /// view() 拿的是 &self，字段得走内部可变性（与 error_notified 同样的
+    /// Arc<AtomicBool> 写法）。窗口（及其 HWND）在首帧之后才就绪，同步
+    /// 失败时由 view() 每帧重试，成功后置位，避免逐帧刷 dwmapi。
+    titlebar_applied: Arc<AtomicBool>,
     /// 快捷键捕获刚写入草稿：update 末尾统一实时落盘
     ///（apply_capture_result 在 match 之前执行，那时还没有可用 sender）。
     capture_dirty: bool,
@@ -334,11 +346,18 @@ fn update_op_is_current(generation_shared: &AtomicU64, generation: u64) -> bool 
     generation_shared.load(Ordering::SeqCst) == generation
 }
 
+/// Esc 的返回目标：只有当前在设置页时才返回「设置页之前的那一页」。
+///
+/// 在别的页面按 Esc 不产生导航，否则会莫名其妙地跳页。
+fn settings_back_target<'a>(current: &str, before_settings: &'a str) -> Option<&'a str> {
+    (current == NAV_TAG_SETTINGS).then_some(before_settings)
+}
+
 impl Component for RootComponent {
     type Input = RootInput;
     type Message = RootMessage;
 
-    fn create(input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let initial_expanded = {
             let c = input.controller.lock();
             c.nav_pane_expanded()
@@ -363,6 +382,20 @@ impl Component for RootComponent {
             render.request();
         }));
 
+        // 系统深浅色主题在运行中切换时，窗口过程收到 WM_SETTINGCHANGE 后
+        // 通过这个回调请求一次重绘；Refresh 里再按当前选择重算主题。
+        let render = input.render.clone();
+        window_utils::set_theme_listener(Arc::new(move || {
+            render.request();
+        }));
+
+        // Ctrl+, / Esc 在窗口过程（UI 线程）里到达，这里把动作转成组件消息，
+        // 让导航状态仍然只由 update() 修改。
+        let sender = context.sender();
+        window_utils::set_nav_listener(Rc::new(move |action| {
+            let _ = sender.send(RootMessage::NavShortcut(action));
+        }));
+
         let component = Self {
             controller: Arc::clone(&input.controller),
             render: input.render.clone(),
@@ -372,6 +405,7 @@ impl Component for RootComponent {
 
             nav_expanded: initial_expanded,
             nav_selected: NAV_TAG_HOME.to_string(),
+            nav_before_settings: NAV_TAG_HOME.to_string(),
             settings_error: None,
             hotkey_status: None,
             theme_choice,
@@ -382,8 +416,15 @@ impl Component for RootComponent {
             // 首次声明，之后再读就已经晚了。
             initial_placement: window_utils::initial_window_placement(),
             placement_logged: false,
+            titlebar_applied: Arc::new(AtomicBool::new(false)),
             capture_dirty: false,
         };
+
+        // 标题栏材质：WinUI 的 backdrop 只覆盖内容区，标题栏由 DWM 绘制且停在
+        // 窗口创建时的默认值（Mica）。启动时按配置里的初始 backdrop 显式同步一次；
+        // 窗口还没创建好时 find_hwnd() 拿不到句柄，函数内部安静跳过，由 view()
+        // 的重试在窗口就绪后补齐。
+        window_utils::apply_titlebar_backdrop(initial_backdrop);
 
         // 启动时后台静默检查更新（受配置控制）。
         if auto_update_enabled {
@@ -399,7 +440,13 @@ impl Component for RootComponent {
         self.apply_capture_result();
 
         match message {
-            RootMessage::Refresh => {}
+            RootMessage::Refresh => {
+                // 系统主题变化也走 Refresh：只有「跟随系统」才需要重算，
+                // 用户手动选定的浅色/深色不能被系统设置覆盖。
+                if self.theme_choice == ThemeChoice::FollowSystem {
+                    self.effective_theme = theme_for(self.theme_choice);
+                }
+            }
             RootMessage::NavSelected(tag) => {
                 // 框架内置的 SettingsItem 没有我们声明的 Tag，回调收到的是 None
                 // （或框架自己的字符串）；我们自己声明的项才有明确的 Tag。
@@ -425,6 +472,12 @@ impl Component for RootComponent {
                     //   所以走下面的正常流程。）
                     return;
                 }
+                // 记录进入设置页之前所在的页面：Esc 返回时回到这里。
+                // 只在「真正从别的页面切进来」时更新，设置页内部的重新选中
+                // 不会把返回目标覆盖成设置页自己。
+                if target == NAV_TAG_SETTINGS && self.nav_selected != NAV_TAG_SETTINGS {
+                    self.nav_before_settings = self.nav_selected.clone();
+                }
                 // 离开设置页时结束快捷键录制，避免继续吞掉键盘输入；
                 // 同时把热键草稿提交一次（输入过程中不逐字落盘，
                 // 在离开页面这个出口统一校验保存）。
@@ -435,6 +488,24 @@ impl Component for RootComponent {
                 self.nav_selected = target.to_string();
             }
             RootMessage::GitHubRevert => self.nav_revert = false,
+            RootMessage::NavShortcut(action) => match action {
+                window_utils::NavShortcut::OpenSettings => {
+                    // 与点击设置项走同一条路径，复用其副作用（结束录制、保存）。
+                    // 已经在设置页时由 NavSelected 的早退判断自然变成 no-op。
+                    let _ = context
+                        .sender()
+                        .send(RootMessage::NavSelected(Some(NAV_TAG_SETTINGS.to_string())));
+                }
+                window_utils::NavShortcut::Back => {
+                    if let Some(target) =
+                        settings_back_target(&self.nav_selected, &self.nav_before_settings)
+                    {
+                        let _ = context
+                            .sender()
+                            .send(RootMessage::NavSelected(Some(target.to_string())));
+                    }
+                }
+            },
             RootMessage::NavPaneOpenChanged(open) => {
                 // windows-reactor 0.101 的 NavigationView 不会在加载模板时把
                 // IsPaneOpen 改回默认值（0.100 会，旧版为此做过「让位再收敛」的
@@ -543,17 +614,17 @@ impl Component for RootComponent {
                 self.live_save_settings(context);
             }
             RootMessage::SetDraftBackdrop(index) => {
-                let backdrop = match index {
-                    1 => config::config::Backdrop::MicaAlt,
-                    2 => config::config::Backdrop::Acrylic,
-                    _ => config::config::Backdrop::Mica,
-                };
+                // 越界序号回落默认材质（与下拉列表同源，见 Backdrop::ALL）。
+                let backdrop = config::config::Backdrop::from_index(index).unwrap_or_default();
                 {
                     let mut c = self.controller.lock();
                     c.draft_general.backdrop = backdrop;
                 }
                 // 实时预览 + 实时落盘：改动立即可见，也立即写进配置。
                 self.backdrop = system_backdrop(backdrop);
+                // 标题栏材质同步：内容区 backdrop 变了，DWM 绘制的标题栏
+                // 不会自己跟着变，这里显式下发一次。
+                window_utils::apply_titlebar_backdrop(backdrop);
                 self.live_save_settings(context);
             }
             RootMessage::StartUpdateCheck => self.start_update_check(),
@@ -601,6 +672,17 @@ impl Component for RootComponent {
         // 位置恢复不用在这里做：框架的 initial_placement 在窗口显示前
         // 就已经把它摆到记忆的位置了。
         window_utils::install_window_hooks();
+
+        // 标题栏材质：与窗口钩子同理，HWND 在首帧之后才就绪，成功前每帧
+        // 重试一次；控制器里的 backdrop 是同步的单一来源（草稿实时落盘）。
+        if !self.titlebar_applied.load(Ordering::SeqCst)
+            && window_utils::apply_titlebar_backdrop({
+                let c = self.controller.lock();
+                c.backdrop()
+            })
+        {
+            self.titlebar_applied.store(true, Ordering::SeqCst);
+        }
 
         // 一次性副作用：向 Application.Resources 注入 Pane 背景覆盖资源，
         // 这样 NavigationView 的 Pane 背景才能在亮/暗主题下都正确。
@@ -739,9 +821,16 @@ impl RootComponent {
 /// 框架默认主题，系统暗色下窗口背景会异常偏暗。旧版因此显式检测系统主题，
 /// 这里沿用同一做法：跟随系统时按检测结果给出 Light/Dark。
 pub fn theme_for(choice: ThemeChoice) -> WindowTheme {
+    theme_for_system(choice, detect_system_is_dark())
+}
+
+/// 主题选择的纯映射：把「系统当前是不是深色」作为入参，便于单测。
+///
+/// 只有「跟随系统」才看系统深浅；手动选择始终以用户选择为准。
+fn theme_for_system(choice: ThemeChoice, system_is_dark: bool) -> WindowTheme {
     match choice {
         ThemeChoice::FollowSystem => {
-            if detect_system_is_dark() {
+            if system_is_dark {
                 WindowTheme::Dark
             } else {
                 WindowTheme::Light
@@ -817,5 +906,60 @@ pub fn open_url_in_browser(url: &str) {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 主题选择的映射：跟随系统时按系统深浅，手选时始终以选择为准。
+    ///
+    /// 运行中切换系统主题会触发 Refresh，此映射决定重算结果——手选浅色时
+    /// 系统变深不能把窗口带成深色。
+    #[test]
+    fn theme_for_system_maps_choices() {
+        assert!(matches!(
+            theme_for_system(ThemeChoice::FollowSystem, true),
+            WindowTheme::Dark
+        ));
+        assert!(matches!(
+            theme_for_system(ThemeChoice::FollowSystem, false),
+            WindowTheme::Light
+        ));
+        assert!(matches!(
+            theme_for_system(ThemeChoice::Light, true),
+            WindowTheme::Light
+        ));
+        assert!(matches!(
+            theme_for_system(ThemeChoice::Dark, false),
+            WindowTheme::Dark
+        ));
+    }
+
+    /// Esc 在设置页生效：返回进入设置页之前的那一页。
+    #[test]
+    fn settings_back_target_returns_previous_page_from_settings() {
+        assert_eq!(
+            settings_back_target(NAV_TAG_SETTINGS, NAV_TAG_HOME),
+            Some(NAV_TAG_HOME)
+        );
+    }
+
+    /// 不在设置页时 Esc 不导航。
+    #[test]
+    fn settings_back_target_is_none_outside_settings() {
+        assert_eq!(settings_back_target(NAV_TAG_HOME, NAV_TAG_HOME), None);
+    }
+
+    /// 默认返回目标是首页：create() 用 NAV_TAG_HOME 初始化
+    /// nav_before_settings，从首页进入设置页后按 Esc 应回到首页。
+    #[test]
+    fn nav_before_settings_defaults_to_home() {
+        assert_eq!(
+            settings_back_target(NAV_TAG_SETTINGS, NAV_TAG_HOME),
+            Some(NAV_TAG_HOME)
+        );
+        assert_ne!(NAV_TAG_HOME, NAV_TAG_SETTINGS);
     }
 }

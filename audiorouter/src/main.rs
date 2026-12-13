@@ -289,7 +289,7 @@ fn main() -> Result<()> {
     // 用户在系统设置中切换 VPN 代理时自动热加载，无需重启应用。
     update::init_proxy_watcher();
 
-    // 清理上次更新残留的安装包（%TEMP%\AudioRouter-Updates\*.exe），
+    // 清理上次更新残留的安装包（%TEMP%\<APP_ID>-Updates\*.exe），
     // 避免多次更新后临时文件累积占用磁盘。
     update::cleanup_old_installers();
 

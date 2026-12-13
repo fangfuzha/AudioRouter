@@ -1,0 +1,49 @@
+# 依赖升级机器人（GitHub Dependabot）。
+#
+# 生效条件：本文件必须在默认分支 main 上。版本升级 PR 由本文件驱动；
+# 安全更新还需要在仓库 Settings → Code security 里打开
+# Dependabot alerts / Dependabot security updates。
+version: 2
+
+updates:
+  # Rust 依赖。整个 workspace 共用根目录的一份 Cargo.lock，所以只需 /。
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 10
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      # windows / windows-core / windows-reactor / windows-sys 必须保持同一条
+      # 版本线（见 AGENTS.md 的依赖表）。拆成多个 PR 分别合并，
+      # 很容易在某个 crate 上留下不一致的版本。
+      windows:
+        patterns: ["windows", "windows-core", "windows-sys", "windows-link", "windows-reactor"]
+      # 其余补丁级更新合成一个 PR，减少噪音。
+      patch-updates:
+        patterns: ["*"]
+        update-types: ["patch"]
+      # 次版本更新单独成组，方便逐个评估（0.x 的次版本按惯例可能含破坏性变更）。
+      minor-updates:
+        patterns: ["*"]
+        update-types: ["minor"]
+
+  # GitHub Actions（ci.yml / release-windows.yml 里固定的大版本）。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    labels: ["dependencies", "ci"]
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions:
+        patterns: ["*"]

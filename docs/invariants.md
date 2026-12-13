@@ -293,20 +293,31 @@
 
 ## 八、卸载与用户数据
 
+- **应用标识统一用 `app_core::paths::APP_ID`**（`io.github.fangfuzha.AudioRouter`，
+  GitHub 仓库地址的反向域名写法）。数据目录、注册表键、自启项、临时目录、安装目录
+  都用它，避免和同名软件（另一个 AudioRouter）互相踩踏。改它等于换身份：
+  必须同步修改 `installer/AudioRouter.iss` 里的目录与 `[Code]` 删除清单。
 - **卸载「删除所有用户数据」必须覆盖软件运行时的全部写入落点。** 软件产生的数据
-  一共五处，漏一处就是「删不干净」：
-  1. `%LOCALAPPDATA%\AudioRouter` —— settings.toml、logs、cache（`app_core/src/paths.rs`
+  一共五处，漏一处就是「删不干净」（下列 `<APP_ID>` = `io.github.fangfuzha.AudioRouter`）：
+  1. `%LOCALAPPDATA%\<APP_ID>` —— settings.toml、logs、cache（`app_core/src/paths.rs`
      的 `app_config_dir()` 优先 LOCALAPPDATA、退回 APPDATA）；
-  2. `%APPDATA%\AudioRouter` —— 回退路径，目录不存在时 `DelTree` 是无害 no-op；
-  3. `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 值 `AudioRouter` —— 开机自启，
+  2. `%APPDATA%\<APP_ID>` —— 回退路径，目录不存在时 `DelTree` 是无害 no-op；
+  3. `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 值 `<APP_ID>` —— 开机自启，
      应用运行时自建，Inno Setup 不会自动清（`app_core/src/autostart.rs`）；
-  4. `HKCU\SOFTWARE\AudioRouter` 键 —— 窗口位置记忆（`app_core/src/window_placement.rs`
+  4. `HKCU\SOFTWARE\<APP_ID>` 键 —— 窗口位置记忆（`app_core/src/window_placement.rs`
      的 `SUB_KEY`，值 `WindowPlacement`）；
-  5. `%TEMP%\AudioRouter-Updates` —— 更新下载的安装包残留（`audiorouter/src/update.rs`
+  5. `%TEMP%\<APP_ID>-Updates` —— 更新下载的安装包残留（`audiorouter/src/update.rs`
      的 `updates_tmp_dir()`，应用启动时也会自清）。
   **新增任何数据落点时（新文件、新注册表值），必须同步更新
   `installer/AudioRouter.iss` `[Code]` 段的删除清单与 AGENTS.md 速查**，
   否则卸载选项名不副实。
+- **旧版落点（`%LOCALAPPDATA%\AudioRouter`、`HKCU\SOFTWARE\AudioRouter`、
+  Run 值 `AudioRouter`）不再被新版使用，也不会自动迁移或删除。** 2026-12 改用
+  `<APP_ID>` 时选择了「全新开始」：旧设置不迁移。卸载器不删这些旧路径，
+  是为了避免误删同名软件的数据；需要清理时手动删除即可。
+- **安装目录也使用 `<APP_ID>`**（`{autopf}\<APP_ID>`）。Inno Setup 升级时默认沿用
+  上次的安装目录（`UsePreviousAppDir`），所以要彻底换到新目录，需要先卸载旧版本。
+  安装包的 AppId（GUID）保持不变，卸载/升级记录才能连续。
 - **复选框默认不勾选。** 静默卸载（`/VERYSILENT`，自动更新场景）不显示这一页，
   默认保留可避免静默流程误删用户数据。
 - **删除在 `usPostUninstall` 阶段执行**，不是 `usUninstall`：前者等 `[UninstallRun]`

@@ -785,7 +785,8 @@ pub fn format_size(bytes: u64) -> String {
 ///
 /// 位于系统临时目录下：`%TEMP%\AudioRouter-Updates\`
 fn updates_tmp_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("AudioRouter-Updates")
+    // 带应用标识，避免和同名软件的临时目录互相清理。
+    std::env::temp_dir().join(format!("{}-Updates", app_core::paths::APP_ID))
 }
 
 /// 清理临时下载目录中残留的旧安装包。

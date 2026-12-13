@@ -54,10 +54,34 @@ pub struct General {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backdrop {
+    // alias："None" 是曾经存在、后来被移除的选项。旧 settings.toml 里可能还留着
+    // 这个值，直接映射到默认材质，避免反序列化失败导致整个配置加载出错。
     #[default]
+    #[serde(alias = "None")]
     Mica,
     MicaAlt,
     Acrylic,
+}
+
+impl Backdrop {
+    /// 全部背景材质，顺序 = UI 下拉框顺序。
+    ///
+    /// 下拉项文案与「序号 → 枚举」的映射都以这张表为准：新增变体只在这里
+    /// 加一行，界面和消息处理自动跟上（曾经因为两份列表各写一遍而漏掉过一项）。
+    pub const ALL: [Backdrop; 3] = [Backdrop::Mica, Backdrop::MicaAlt, Backdrop::Acrylic];
+
+    /// 在 `ALL` 中的位置（即下拉框序号）。
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|b| *b == self)
+            .expect("ALL 必须覆盖全部变体")
+    }
+
+    /// `index()` 的逆运算；越界返回 `None`。
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +448,20 @@ fn default_config_dir() -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// 下拉顺序与「序号 → 枚举」的映射必须同源，否则会出现
+    /// 「列表少一项、选中项错位」这类问题。
+    #[test]
+    fn backdrop_all_is_self_consistent() {
+        assert_eq!(Backdrop::ALL.len(), 3);
+        for (i, backdrop) in Backdrop::ALL.iter().enumerate() {
+            assert_eq!(backdrop.index(), i);
+            assert_eq!(Backdrop::from_index(i), Some(*backdrop));
+        }
+        assert_eq!(Backdrop::from_index(3), None);
+        // 默认材质是列表第一项。
+        assert_eq!(Backdrop::default(), Backdrop::ALL[0]);
+    }
 
     #[test]
     fn roundtrip_serialize_deserialize() {

@@ -50,7 +50,9 @@ fn set_autostart_inner(enabled: bool) -> Result<()> {
         let rc = unsafe {
             RegSetValueExW(
                 handle,
-                windows::core::w!("AudioRouter"),
+                // 与 `paths::APP_ID` 一致：反向域名形式，避免和同名软件
+                // 的自启项碰撞。安装脚本的卸载段删除的是同一个名字。
+                windows::core::w!("io.github.fangfuzha.AudioRouter"),
                 Some(0),
                 REG_SZ,
                 Some(bytes),
@@ -62,7 +64,7 @@ fn set_autostart_inner(enabled: bool) -> Result<()> {
         }
     } else {
         unsafe {
-            let _ = RegDeleteValueW(handle, windows::core::w!("AudioRouter"));
+            let _ = RegDeleteValueW(handle, windows::core::w!("io.github.fangfuzha.AudioRouter"));
         }
     }
 

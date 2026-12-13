@@ -76,7 +76,8 @@ client and writes to N render clients on a 3ms timer; see
 - **安装包的运行时文件绝不从 `target/` 拿**，必须按白名单从 nupkg/MSIX 抽取。
 - **不许提交大文件（> 1MB）**：`scripts/check-large-files.ps1` + CI `size-guard` job 双重阻断，例外登记在 `scripts/large-files-allowlist.txt`。
 - **WindowsAppRuntime 版本要四件套一起升**（见 [docs/packaging.md](docs/packaging.md)）。
-- **卸载「删除所有用户数据」必须覆盖全部落点**：`%LOCALAPPDATA%\AudioRouter`（含 settings.toml、logs、cache）、`%APPDATA%\AudioRouter` 回退、HKCU Run 自启值、HKCU\SOFTWARE\AudioRouter 窗口位置键、`%TEMP%\AudioRouter-Updates`；默认不勾选，删除在 `usPostUninstall` 阶段执行。**新增数据落点时同步更新 `installer/AudioRouter.iss` 的 `[Code]` 段**，全文见 [docs/invariants.md](docs/invariants.md)。
+- **应用标识统一用 `app_core::paths::APP_ID`**（`io.github.fangfuzha.AudioRouter`，GitHub 仓库地址的反向域名写法）：数据目录、注册表键、自启项、临时目录、安装目录都用它，避免和同名软件碰撞；改它等于换身份，必须同步改 `installer/AudioRouter.iss`。
+- **卸载「删除所有用户数据」必须覆盖全部落点**：`%LOCALAPPDATA%\io.github.fangfuzha.AudioRouter`（含 settings.toml、logs、cache）、`%APPDATA%\<APP_ID>` 回退、HKCU Run 自启值、HKCU\SOFTWARE\<APP_ID> 窗口位置键、`%TEMP%\<APP_ID>-Updates`；默认不勾选，删除在 `usPostUninstall` 阶段执行。**新增数据落点时同步更新 `installer/AudioRouter.iss` 的 `[Code]` 段**，全文见 [docs/invariants.md](docs/invariants.md)。
 
 ## 验证纪律（UI 自动化）
 
@@ -87,7 +88,7 @@ client and writes to N render clients on a 3ms timer; see
   说明「无法自动验证，需用户手动确认」，不要反复重跑同一套脚本。
 - 探针脚本只写在临时目录，用完清理，**不得留在工作区**。
 - 需要「点了会不会真的触发」这类结论时，优先用应用自身日志
-  （`%LOCALAPPDATA%\AudioRouter\logs\AudioRouter.log`）取证，
+  （`%LOCALAPPDATA%\io.github.fangfuzha.AudioRouter\logs\AudioRouter.log`）取证，
   而不是堆叠 UIA 脚本重试。
 - 自动化探测失败时先怀疑探测手段本身（点击坐标、窗口聚焦、实例唯一性），
   不要把「探针没打中」当成「功能有 bug」下结论。

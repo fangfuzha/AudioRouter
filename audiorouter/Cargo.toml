@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.95"
 
@@ -51,6 +51,8 @@ windows = { version = "0.101", features = [
 # windows-sys 的裸句柄；update.rs 的注册表段已迁到 windows crate 类型化绑定。
 # Win32_Graphics_Gdi / Win32_Security 是 windows-sys 自身的 gating 要求
 # （WNDCLASSW 与 CreateMutexW 分别挂在这两个 feature 下），不是本 crate 直接引用。
+# Win32_Graphics_Dwm 是标题栏材质同步用的：DwmSetWindowAttribute
+# （DWMWA_SYSTEMBACKDROP_TYPE）只在 Win32_Graphics_Dwm feature 下暴露。
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
@@ -59,6 +61,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
 ] }
 parking_lot = "0.13"
