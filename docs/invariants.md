@@ -318,16 +318,41 @@
 - **安装目录也使用 `<APP_ID>`**（`{autopf}\<APP_ID>`）。Inno Setup 升级时默认沿用
   上次的安装目录（`UsePreviousAppDir`），所以要彻底换到新目录，需要先卸载旧版本。
   安装包的 AppId（GUID）保持不变，卸载/升级记录才能连续。
-- **复选框默认不勾选。** 静默卸载（`/VERYSILENT`，自动更新场景）不显示这一页，
-  默认保留可避免静默流程误删用户数据。
+- **删除用户数据只有一个决策来源 `DeleteUserDataRequested`，最终只在
+  `usPostUninstall` 执行一次。**
+  1. 交互式卸载在 `InitializeUninstall`（内置确认框**之前**）弹自定义 `TSetupForm` 对话框：
+     说明文本 + 「删除所有用户数据」复选框（默认不勾选）+「卸载」（默认）/「取消」按钮。
+     勾选并确认 = 删除，不勾选 = 保留，取消 / 关闭窗口 = 中止卸载（返回 False）。
+     **为什么不在进度页放复选框**：卸载器可自定义的界面只有进度页，而进度页在
+     用户确认卸载之后才出现，选项出现得太晚；内置确认框既不能替换也不能挂控件，
+     `InitializeUninstall` 是唯一能在确认之前执行脚本的钩子。
+  2. `/DELETEAPPDATA`、`/DELETEAPPDATA=1`、`/DELETEAPPDATA=true`（大小写不敏感）：
+     在 `InitializeUninstall` 里用 `{param:DELETEAPPDATA|0}` 解析，已要求删除时
+     不再询问。这是**静默卸载**（`/VERYSILENT`，自动更新场景）唯一能删数据的途径。
+     缺省值必须是 `0` 而不是空串：`{param}` 在参数不存在时返回缺省值，空串缺省
+     会让每次卸载都被当成「要求删除」。
+  3. 静默卸载（`UninstallSilent`）不弹窗，只由参数决定；默认保留可避免静默流程
+     误删用户数据。
+- **卸载脚本里取用户临时目录必须用 `{%TEMP}`，不能用 `{tmp}`。** Inno 的
+  `{tmp}` 是卸载器启动时在临时目录下新建的子目录（形如
+  `C:\Windows\Temp\IS-xxxxx.tmp`，退出即删），并不是用户的 TEMP 本身；应用的
+  更新残留落在 `%TEMP%\<APP_ID>-Updates`，用 `{tmp}` 会静默删不到。更早的
+  写法 `{temp}` 是根本不存在的常量，卸载时会抛
+  `Runtime error: 内部错误: Unknown constant "temp"`。
+- **卸载脚本里只能用 `UninstallSilent`，不能用 `WizardSilent`。**
+  `WizardSilent` 属于安装器；在卸载器里调用会运行时崩溃：
+  `Runtime error: 内部错误: Cannot call "WizardSilent" function during Uninstall.`
 - **删除在 `usPostUninstall` 阶段执行**，不是 `usUninstall`：前者等 `[UninstallRun]`
   （taskkill 结束进程）与文件删除全部完成后才触发，此时删数据目录不会被占用文件阻塞。
 - **Pascal Script 没有裸的 `RegDeleteKey`。** ISCmplr.dll 只提供
   `RegDeleteKeyIncludingSubkeys` / `RegDeleteKeyIfEmpty` / `RegDeleteValue` /
   `RegKeyExists`；删整个键用 `RegDeleteKeyIncludingSubkeys`（键不存在返回 False，无害）。
   写脚本时先用编译器试一遍，别凭 Inno Setup 文档记忆函数名。
-- **caption 写成中英双语。** `[Code]` 段中英文向导共用、无法按语言切换，
-  双语 caption 是当前折中；纯中文 caption 在英文系统上会变成乱码风险，
-  纯英文在中文系统上同样别扭。
+- **卸载对话框的文案按活动语言显示单语，英文兜底。** `[Code]` 段没有消息本地化
+  机制（`{cm:...}` 只在向导里生效），控件 caption 由 `IsChineseUi()` 决定：
+  `Pos('chinese', Lowercase(ActiveLanguage())) > 0`。中文语言包显示中文，
+  其它语言（含 english 与未知语言）显示英文。**不要用 `GetUILanguage()`**：
+  它返回 Windows 的 LANGID，不是安装器的活动语言。也不要退回中英双语拼接：
+  两种语言混排既难看，又把说明文本撑得过高。
 - 不涉及 HKLM 写入；`update.rs` 只**读取**系统 Internet Settings（代理），
   那是系统配置不是本软件数据，卸载不碰。

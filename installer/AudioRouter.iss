@@ -135,47 +135,169 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 
 [Code]
 var
-  DeleteUserDataCheckBox: TNewCheckBox;
+  { /DELETEAPPDATA 开关的解析结果，也是「是否删除用户数据」的唯一决策来源。
+    InitializeUninstall 里赋值，usPostUninstall 只读它。 }
+  DeleteUserDataRequested: Boolean;
 
-procedure InitializeUninstallProgressForm();
+  { 界面文案语言：卸载器的 [Code] 段没有消息本地化机制，控件 caption 只能自己
+    按活动语言决定。ActiveLanguage 返回当前语言的名字，本项目 [Languages] 只有
+    chinesesimplified 与 english；用子串匹配而不是全等，语言名大小写或后缀变化
+    （例如变成 Chinese (Simplified)）时也不会失效。 }
+function IsChineseUi(): Boolean;
 begin
-  { 中英双语 caption：安装向导同时打包中文与英文，[Code] 段是共用的，无法按语言切换。 }
-  DeleteUserDataCheckBox := TNewCheckBox.Create(UninstallProgressForm);
-  DeleteUserDataCheckBox.Parent := UninstallProgressForm;
-  DeleteUserDataCheckBox.Caption := 'Delete all user data created by this program (settings, logs, cache, window placement, autostart) / 删除本程序产生的所有用户数据（设置、日志、缓存、窗口位置、开机自启）';
-  DeleteUserDataCheckBox.Left := ScaleX(20);
-  DeleteUserDataCheckBox.Top := ScaleY(140);
-  DeleteUserDataCheckBox.Width := ScaleX(460);
-  DeleteUserDataCheckBox.Height := ScaleY(20);
-  { 默认不勾选：静默卸载（/VERYSILENT，如自动更新场景）不显示这一页，
-    默认不勾选可避免静默流程误删用户数据。 }
-  DeleteUserDataCheckBox.Checked := False;
+  Result := Pos('chinese', Lowercase(ActiveLanguage())) > 0;
+end;
+
+  { 文案二选一：除中文外一律英文。英文是兜底，未知语言至少显示可读文本，
+    不会出现乱码或空串。 }
+function UiText(Zh, En: String): String;
+begin
+  if IsChineseUi() then
+    Result := Zh
+  else
+    Result := En;
+end;
+
+  { 自定义卸载对话框：内置确认框既不能替换也不能挂控件，所以用 TSetupForm 自己画。
+    用户需要的是「删除数据」复选框（默认不勾选），而不是 是/否/取消 三选一的 MsgBox。
+    返回 False 表示用户取消（中止卸载）；返回 True 时 DeleteUserDataRequested
+    已按复选框状态赋值。 }
+function ConfirmUninstallDataDeletion(): Boolean;
+var
+  Form: TSetupForm;
+  InfoText: TNewStaticText;
+  DeleteCheckBox: TNewCheckBox;
+  UninstallButton, CancelButton: TNewButton;
+  ButtonWidth: Integer;
+begin
+  Result := False;
+  { 宽高传未缩放的值：CreateCustomForm 会按 DPI 自动缩放，官方文档明确要求
+    这里不能再包 ScaleX / ScaleY。KeepSizeY 为 True：高度固定，
+    不随 WizardSizePercent 变化（我们没有任何可纵向伸缩的控件）。 }
+  Form := CreateCustomForm(420, 240, False, True);
+  try
+    Form.Caption := UiText('AudioRouter 卸载', 'AudioRouter Uninstall');
+    { 不在向导页里，没有 WizardForm 可参照，直接居中到屏幕。 }
+    Form.Position := poScreenCenter;
+
+    InfoText := TNewStaticText.Create(Form);
+    InfoText.Parent := Form;
+    InfoText.Left := ScaleX(12);
+    InfoText.Top := ScaleY(12);
+    InfoText.Width := Form.ClientWidth - ScaleX(24);
+    InfoText.AutoSize := False;
+    InfoText.WordWrap := True;
+    { 说明文本按界面语言二选一：不再拼接两种语言，避免中英混排。 }
+    InfoText.Caption := UiText(
+      '卸载 AudioRouter。' + #13#10 +
+      '勾选下面的复选框会同时删除所有用户数据：设置、日志、缓存、窗口位置与开机自启项；不勾选则保留，方便以后重新安装。',
+      'Uninstall AudioRouter.' + #13#10 +
+      'Check the box below to also delete all user data (settings, logs, cache, window placement, autostart). Leave it unchecked to keep them for a future reinstall.');
+    { 先定宽度再量高度：AdjustHeight 按当前宽度计算换行后的真实高度。 }
+    InfoText.AdjustHeight;
+
+    DeleteCheckBox := TNewCheckBox.Create(Form);
+    DeleteCheckBox.Parent := Form;
+    DeleteCheckBox.Left := ScaleX(12);
+    DeleteCheckBox.Top := InfoText.Top + InfoText.Height + ScaleY(16);
+    DeleteCheckBox.Width := Form.ClientWidth - ScaleX(24);
+    DeleteCheckBox.Height := ScaleY(17);
+    DeleteCheckBox.Caption := UiText('删除所有用户数据', 'Delete all user data');
+    { 默认不勾选：删数据不可逆，必须是用户主动选择。 }
+    DeleteCheckBox.Checked := False;
+
+    UninstallButton := TNewButton.Create(Form);
+    UninstallButton.Parent := Form;
+    UninstallButton.Caption := UiText('卸载', 'Uninstall');
+    UninstallButton.Height := ScaleY(23);
+    UninstallButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    UninstallButton.ModalResult := mrOk;
+    UninstallButton.Default := True;
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := UiText('取消', 'Cancel');
+    CancelButton.Height := ScaleY(23);
+    CancelButton.Top := UninstallButton.Top;
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+
+    { 两个按钮等宽，右对齐排在底部。 }
+    ButtonWidth := Form.CalculateButtonWidth([UninstallButton.Caption, CancelButton.Caption]);
+    UninstallButton.Width := ButtonWidth;
+    CancelButton.Width := ButtonWidth;
+    CancelButton.Left := Form.ClientWidth - ScaleX(12) - CancelButton.Width;
+    UninstallButton.Left := CancelButton.Left - ScaleX(8) - UninstallButton.Width;
+
+    Form.ActiveControl := UninstallButton;
+
+    { 只有 mrOk 才继续卸载；点取消、按 Esc 或直接关窗口都视为中止。 }
+    if Form.ShowModal() = mrOk then
+    begin
+      DeleteUserDataRequested := DeleteCheckBox.Checked;
+      Result := True;
+    end;
+  finally
+    Form.Free();
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ParamValue: String;
+begin
+  { 取值约定（大小写不敏感）：/DELETEAPPDATA 单独出现时值为空串，
+    /DELETEAPPDATA=1 与 =true 同样视为要求删除。
+    缺省值写 '0' 而不是空串：param 常量在参数不存在时返回缺省值，若缺省为空串
+    就无法区分「没传」与「传了但不带值」，会让每次卸载都变成删数据。 }
+  ParamValue := Lowercase(ExpandConstant('{param:DELETEAPPDATA|0}'));
+  DeleteUserDataRequested := (ParamValue = '') or (ParamValue = '1') or (ParamValue = 'true');
+
+  { 交互式卸载：在这里（内置确认框之前）弹自定义对话框问是否删数据。
+    为什么不放进度页复选框：卸载器可自定义的界面只有进度页，而进度页在用户
+    已经确认卸载之后才出现，选项出现得太晚；内置确认框既不能替换也不能挂控件。
+    InitializeUninstall 是唯一能在确认之前执行脚本的钩子，返回 False 还能中止卸载。
+    静默卸载没有交互能力，不弹窗（否则 /VERYSILENT 会被对话框卡住），
+    只由 /DELETEAPPDATA 参数决定。 }
+  if (not DeleteUserDataRequested) and (not UninstallSilent) then
+  begin
+    if not ConfirmUninstallDataDeletion() then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  { 必须用 usPostUninstall 而不是 usUninstall：usPostUninstall 在 [UninstallRun]
-    （taskkill 结束进程）和文件删除全部完成之后才触发，与它们内部顺序无关，
-    此时删数据目录不会被占用文件阻塞。 }
-  if (CurUninstallStep = usPostUninstall) and DeleteUserDataCheckBox.Checked then
+  if CurUninstallStep = usPostUninstall then
   begin
-    { 数据目录：settings.toml、logs、cache 都在这里（app_core/src/paths.rs 的
-      app_config_dir() 优先 LOCALAPPDATA、退回 APPDATA）。
-      旧版目录 %LOCALAPPDATA%\AudioRouter 不在这里删除：新版已不再使用它，
-      而删除有误伤同名软件数据的风险。 }
-    DelTree(ExpandConstant('{localappdata}\{#MyAppIdentity}'), True, True, True);
-    { APPDATA 回退路径，目录不存在时 DelTree 是无害 no-op。 }
-    DelTree(ExpandConstant('{userappdata}\{#MyAppIdentity}'), True, True, True);
-    { 开机自启注册表值由应用运行时自建，Inno Setup 不会自动清；
-      值不存在时 RegDeleteValue 返回 False，无害。 }
-    RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', '{#MyAppIdentity}');
-    { 窗口位置记忆键：HKCU\SOFTWARE\io.github.fangfuzha.AudioRouter
-      （app_core/src/window_placement.rs 的 SUB_KEY）。RegDeleteKeyIncludingSubkeys
-      删整个键（含子键），键不存在时返回 False，无害。 }
-    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'SOFTWARE\{#MyAppIdentity}');
-    { 更新下载残留：%TEMP%\io.github.fangfuzha.AudioRouter-Updates\（应用启动时
-      也会自清，这里连临时目录一并删干净）。DelTree 对不存在的目录是无害 no-op。 }
-    DelTree(ExpandConstant('{temp}\{#MyAppIdentity}-Updates'), True, True, True);
+    { 必须用 usPostUninstall 而不是 usUninstall：它在 [UninstallRun]
+      （taskkill 结束进程）和文件删除全部完成之后才触发，此时删数据目录
+      不会被占用文件阻塞。usUninstall 阶段不再弹任何对话框：询问已经在
+      InitializeUninstall（确认之前）做过了。 }
+    if DeleteUserDataRequested then
+    begin
+      { 数据目录：settings.toml、logs、cache 都在这里（app_core/src/paths.rs 的
+        app_config_dir() 优先 LOCALAPPDATA、退回 APPDATA）。
+        旧版目录 %LOCALAPPDATA%\AudioRouter 不在这里删除：新版已不再使用它，
+        而删除有误伤同名软件数据的风险。 }
+      DelTree(ExpandConstant('{localappdata}\{#MyAppIdentity}'), True, True, True);
+      { APPDATA 回退路径，目录不存在时 DelTree 是无害 no-op。 }
+      DelTree(ExpandConstant('{userappdata}\{#MyAppIdentity}'), True, True, True);
+      { 开机自启注册表值由应用运行时自建，Inno Setup 不会自动清；
+        值不存在时 RegDeleteValue 返回 False，无害。 }
+      RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', '{#MyAppIdentity}');
+      { 窗口位置记忆键：HKCU\SOFTWARE\io.github.fangfuzha.AudioRouter
+        （app_core/src/window_placement.rs 的 SUB_KEY）。RegDeleteKeyIncludingSubkeys
+        删整个键（含子键），键不存在时返回 False，无害。 }
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'SOFTWARE\{#MyAppIdentity}');
+      { 更新下载残留：%TEMP%\io.github.fangfuzha.AudioRouter-Updates\（应用启动时
+        也会自清，这里连临时目录一并删干净）。DelTree 对不存在的目录是无害 no-op。 }
+      DelTree(ExpandConstant('{%TEMP}\{#MyAppIdentity}-Updates'), True, True, True);
+    end;
   end;
 end;
-
