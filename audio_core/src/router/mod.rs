@@ -26,6 +26,10 @@ pub struct Router {
     subscribers: Arc<Mutex<Vec<mpsc::Sender<WorkerEvent>>>>,
 }
 
+/// 音频包回调类型（与 worker.rs 中的定义一致）。None 表示调用方不要
+/// PCM 数据，worker 将跳过 f32 转换热路径。
+type PacketCallback = dyn Fn(&[f32], u32, u16) + Send + Sync;
+
 impl Router {
     /// Creates a new router instance.
     pub fn new() -> Self {
@@ -49,6 +53,12 @@ impl Router {
     where
         F: Fn(&[f32], u32, u16) + Send + Sync + 'static,
     {
+        self.start_inner(cfg, Some(cb))
+    }
+
+    /// 启动 worker 的公共实现。cb 为 None 时 worker 跳过 f32 转换热路径
+    /// （渲染走原始字节直拷），Some 时每包把 PCM 转成 f32 交给回调。
+    fn start_inner(&self, cfg: RouterConfig, cb: Option<Arc<PacketCallback>>) -> Result<()> {
         {
             let mut st = self.inner.write();
             if st.running {
@@ -102,12 +112,15 @@ impl Router {
         }
     }
 
-    /// Starts routing with a no-op callback.
+    /// Starts routing without exposing captured PCM frames.
+    ///
+    /// Worker skips the f32 conversion hot path entirely: rendering copies raw
+    /// bytes via `copy_with_channel_mode`, so the conversion would be pure
+    /// per-packet overhead (~19KB/packet at 48kHz/stereo/f32).
     ///
     /// Prefer `start_with_callback` if you need to process the audio frames.
     pub fn start(&self, cfg: RouterConfig) -> Result<()> {
-        let noop = Arc::new(|_samples: &[f32], _sr: u32, _ch: u16| {});
-        self.start_with_callback(cfg, noop)
+        self.start_inner(cfg, None)
     }
 
     /// Stops the router and waits for the worker thread to exit.
@@ -151,7 +164,7 @@ impl Router {
 
     /// 订阅 worker 事件。
     ///
-    /// 返回的 Receiver 会收到与 poll_events 相同的事件流，但可以阻塞接收：
+    /// 返回的 Receiver 收到 worker 的完整事件流，但可以阻塞接收：
     /// GUI 侧用一个后台线程 recv()，事件到达时立刻触发重绘，
     /// 无需再用定时器轮询。
     ///
@@ -161,35 +174,6 @@ impl Router {
         let (tx, rx) = mpsc::channel();
         self.subscribers.lock().push(tx);
         rx
-    }
-
-    /// 轮询 worker 事件。应定期调用（如 GUI 定时器）以同步状态。
-    ///
-    /// 返回所有待处理的事件。如果 worker 已退出（Failed 事件之后），
-    /// 会自动清理 running 状态。
-    pub fn poll_events(&self) -> Vec<WorkerEvent> {
-        let mut events = Vec::new();
-        let mut should_reset = false;
-
-        {
-            let st = self.inner.read();
-            if let Some(rx) = &st.worker_event_rx
-                && let Ok(rx) = rx.lock()
-            {
-                while let Ok(ev) = rx.try_recv() {
-                    if matches!(ev, WorkerEvent::Failed(_)) {
-                        should_reset = true;
-                    }
-                    events.push(ev);
-                }
-            }
-        }
-
-        if should_reset {
-            self.reset_state();
-        }
-
-        events
     }
 
     fn reset_state(&self) {

@@ -32,23 +32,16 @@
 ; 编译期检查：部署模式对应的运行时文件必须齐。
 ;
 ; 部署模式不靠宏传递，而是看 staging 里的文件形态（两种形态互斥）：
-; - 自包含：带整套 WindowsAppRuntime 运行时（Microsoft.WindowsAppRuntime.dll 等）
-; - 框架依赖：只带 Microsoft.WindowsAppRuntime.Bootstrap.dll，运行时用系统上的包
+; - 自包含：带整套 WindowsAppRuntime 运行时（Microsoft.UI.Xaml.Controls.dll 等）
+; - 框架依赖：只有 exe，运行时由系统上已装的 WindowsAppRuntime 包提供
+;   （windows-reactor 0.101 起不再随包发布 bootstrapper：框架依赖由 reactor
+;    运行时自行挂载，缺运行时时它自己弹提示让用户去下载）
 ; ISPP 的 == 只能比较字符串，宏比较不可靠，用文件存在性判断更稳。
 ;
 ; 自包含模式缺任何一个运行时文件都会导致「窗口创建失败后静默退出」——
 ; 这正是 v0.3.12~v0.3.16 坏包的成因，所以宁可编译失败也不能出坏包。
-#if FileExists("..\target\installer-staging\Microsoft.WindowsAppRuntime.Bootstrap.dll")
-  ; 框架依赖模式
-  #if FileExists("..\target\installer-staging\Microsoft.WindowsAppRuntime.dll")
-    #error 部署模式冲突：staging 里同时有 bootstrapper 和运行时 DLL
-  #endif
-#else
+#if FileExists("..\target\installer-staging\Microsoft.UI.Xaml.Controls.dll")
   ; 自包含模式
-  #if FileExists("..\target\installer-staging\Microsoft.UI.Xaml.Controls.dll")
-  #else
-    #error 缺少 Microsoft.UI.Xaml.Controls.dll：请先运行 scripts\build-installer.ps1 生成 staging 目录
-  #endif
   #if FileExists("..\target\installer-staging\Microsoft.ui.xaml.dll")
   #else
     #error 缺少 Microsoft.ui.xaml.dll：请先运行 scripts\build-installer.ps1 生成 staging 目录
@@ -135,3 +128,48 @@ Type: files; Name: "{app}\winui3_gui.exe"
 ; 注意：不能使用 skipifsilent，否则 /VERYSILENT 静默安装（自动更新场景）
 ; 不会在安装完成后启动应用，用户会以为"安装重启"只是关闭了软件。
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
+
+[Code]
+var
+  DeleteUserDataCheckBox: TNewCheckBox;
+
+procedure InitializeUninstallProgressForm();
+begin
+  { 中英双语 caption：安装向导同时打包中文与英文，[Code] 段是共用的，无法按语言切换。 }
+  DeleteUserDataCheckBox := TNewCheckBox.Create(UninstallProgressForm);
+  DeleteUserDataCheckBox.Parent := UninstallProgressForm;
+  DeleteUserDataCheckBox.Caption := 'Delete all user data created by this program (settings, logs, cache, window placement, autostart) / 删除本程序产生的所有用户数据（设置、日志、缓存、窗口位置、开机自启）';
+  DeleteUserDataCheckBox.Left := ScaleX(20);
+  DeleteUserDataCheckBox.Top := ScaleY(140);
+  DeleteUserDataCheckBox.Width := ScaleX(460);
+  DeleteUserDataCheckBox.Height := ScaleY(20);
+  { 默认不勾选：静默卸载（/VERYSILENT，如自动更新场景）不显示这一页，
+    默认不勾选可避免静默流程误删用户数据。 }
+  DeleteUserDataCheckBox.Checked := False;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  { 必须用 usPostUninstall 而不是 usUninstall：usPostUninstall 在 [UninstallRun]
+    （taskkill 结束进程）和文件删除全部完成之后才触发，与它们内部顺序无关，
+    此时删数据目录不会被占用文件阻塞。 }
+  if (CurUninstallStep = usPostUninstall) and DeleteUserDataCheckBox.Checked then
+  begin
+    { 数据目录：settings.toml、logs、cache 都在这里（app_core/src/paths.rs 的
+      app_config_dir() 优先 LOCALAPPDATA、退回 APPDATA）。 }
+    DelTree(ExpandConstant('{localappdata}\AudioRouter'), True, True, True);
+    { APPDATA 回退路径，目录不存在时 DelTree 是无害 no-op。 }
+    DelTree(ExpandConstant('{userappdata}\AudioRouter'), True, True, True);
+    { 开机自启注册表值由应用运行时自建，Inno Setup 不会自动清；
+      值不存在时 RegDeleteValue 返回 False，无害。 }
+    RegDeleteValue(HKEY_CURRENT_USER, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'AudioRouter');
+    { 窗口位置记忆键：HKCU\SOFTWARE\AudioRouter（app_core/src/window_placement.rs
+      的 SUB_KEY）。RegDeleteKeyIncludingSubkeys 删整个键（含子键），
+      键不存在时返回 False，无害。 }
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'SOFTWARE\AudioRouter');
+    { 更新下载残留：%TEMP%\AudioRouter-Updates\（应用启动时也会自清，
+      这里连临时目录一并删干净）。DelTree 对不存在的目录是无害 no-op。 }
+    DelTree(ExpandConstant('{temp}\AudioRouter-Updates'), True, True, True);
+  end;
+end;
+

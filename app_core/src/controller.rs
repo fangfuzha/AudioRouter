@@ -2,11 +2,12 @@
 
 use crate::bus::{Request, RouterEvent, ServiceHandle, StateSnapshot};
 use audio_core::com_service::device::DeviceInfo;
-use audio_core::router::{ChannelMode, RouterConfig, RouterTarget};
+use audio_core::router::{ChannelMode, RouterConfig};
 use config::ConfigManager;
 use config::config::{General, Output};
 
 use crate::i18n::I18n;
+use crate::router_config::{self, RouterConfigError};
 
 /// 状态文本的语义级别，GUI 用它决定配色 / 是否弹 InfoBar。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,8 +52,11 @@ pub struct AppController {
     initialized: bool,
     /// 已经处理过的路由事件序号，用来去重。
     last_event_seq: u64,
-    /// 是否已经尝试过「开机自动路由」。
-    auto_route_checked: bool,
+    /// 发起启动时预校验出来的目标数量。
+    ///
+    /// 最终态文案（"路由到 N 个设备"）等服务线程确认启动之后才写，
+    /// 那时用这个计数；拿不到（例如路由不是从这里发起的）就退回当前勾选数。
+    pending_output_count: Option<usize>,
 }
 
 impl AppController {
@@ -77,7 +81,7 @@ impl AppController {
             draft_general: cfg.general.clone(),
             initialized: false,
             last_event_seq: 0,
-            auto_route_checked: false,
+            pending_output_count: None,
         }
     }
 
@@ -130,7 +134,18 @@ impl AppController {
             self.last_event_seq = snapshot.event_seq;
             match snapshot.router_event {
                 Some(RouterEvent::Started) => {
-                    self.status_level = StatusLevel::Ok;
+                    // 路由真的跑起来了，才写最终态文案。
+                    // 计数优先用发起启动时的预校验结果（它与服务线程用的是
+                    // 同一套构造逻辑），拿不到就退回当前勾选数。
+                    let count = match self.pending_output_count.take() {
+                        Some(count) => count,
+                        None => self.enabled_output_count(),
+                    };
+                    let text = self
+                        .i18n
+                        .t("RunningOn")
+                        .replace("{count}", &count.to_string());
+                    self.set_status(StatusLevel::Ok, text);
                 }
                 Some(RouterEvent::Restarting) => {
                     let text = self.i18n.t("Restarting").to_string();
@@ -143,6 +158,8 @@ impl AppController {
                     log::info!("Router: {text}");
                 }
                 Some(RouterEvent::Failed) => {
+                    // 启动失败后这次的目标计数就作废了，交给下次启动重新预校验。
+                    self.pending_output_count = None;
                     let msg = snapshot.message.clone().unwrap_or_default();
                     let text = self.i18n.t("RoutingFailed").replace("{error}", &msg);
                     self.set_status(StatusLevel::Error, text);
@@ -160,13 +177,6 @@ impl AppController {
             self.set_status(StatusLevel::Error, text);
         } else {
             self.hotkey_error = None;
-        }
-
-        // 第一次拿到状态时，如果配置里开了「开机自动路由」而服务还没开始，
-        // 补一次启动请求。
-        if !self.auto_route_checked {
-            self.auto_route_checked = true;
-            self.start_auto_route_if_enabled();
         }
     }
 
@@ -191,19 +201,6 @@ impl AppController {
             return Some(StartBlock::NoOutput);
         }
         None
-    }
-
-    /// 当前已勾选（且仍然存在、不是源设备）的输出设备 id。
-    pub fn enabled_output_ids(&self) -> Vec<String> {
-        let handle = self.config_manager.handle();
-        let cfg = handle.read();
-        let source_id = self.selected_source.as_deref().unwrap_or_default();
-        self.devices
-            .iter()
-            .filter(|d| d.id != source_id)
-            .filter(|d| cfg.outputs.iter().any(|o| o.device_id == d.id && o.enabled))
-            .map(|d| d.id.clone())
-            .collect()
     }
 
     /// 已勾选（且仍然存在、不是源设备）的输出设备数量。
@@ -238,7 +235,7 @@ impl AppController {
                     None => cfg.outputs.push(Output {
                         device_id: id.clone(),
                         enabled,
-                        channel_mode: Some(ChannelMode::Stereo.as_config_str().to_string()),
+                        channel_mode: Some(ChannelMode::Stereo),
                     }),
                 }
             }
@@ -258,7 +255,7 @@ impl AppController {
                 cfg.outputs.push(Output {
                     device_id,
                     enabled,
-                    channel_mode: Some(ChannelMode::Stereo.as_config_str().to_string()),
+                    channel_mode: Some(ChannelMode::Stereo),
                 });
             }
         }) {
@@ -272,12 +269,12 @@ impl AppController {
         let device_id = device_id.to_string();
         if let Err(e) = self.config_manager.update(|cfg| {
             if let Some(output) = cfg.outputs.iter_mut().find(|o| o.device_id == device_id) {
-                output.channel_mode = Some(channel_mode.as_config_str().to_string());
+                output.channel_mode = Some(channel_mode);
             } else {
                 cfg.outputs.push(Output {
                     device_id,
                     enabled: false,
-                    channel_mode: Some(channel_mode.as_config_str().to_string()),
+                    channel_mode: Some(channel_mode),
                 });
             }
         }) {
@@ -290,24 +287,23 @@ impl AppController {
     pub fn start_routing(&mut self) {
         // 先在本地校验配置，给出即时的错误反馈；真正的启动由服务执行，
         // 它会按 settings.toml 里的配置重新读取一遍。
-        let router_cfg = match self.build_router_config() {
+        let router_cfg = match self.preview_router_config() {
             Some(cfg) => cfg,
             None => return,
         };
         let running_count = router_cfg.targets.len();
 
+        // 这里只写临时的"正在启动"：最终态文案由服务线程确认启动后再写，
+        // 否则界面会先显示一个其实还没跑起来的"路由到 N 个设备"。
+        self.pending_output_count = Some(running_count);
+
         let starting = self.i18n.t("Starting").to_string();
         self.set_status(StatusLevel::Idle, starting);
         match self.service.send(&Request::Start) {
-            Ok(()) => {
-                let text = self
-                    .i18n
-                    .t("RunningOn")
-                    .replace("{count}", &running_count.to_string());
-                self.set_status(StatusLevel::Ok, text);
-            }
+            Ok(()) => {}
             Err(e) => {
                 self.is_running = false;
+                self.pending_output_count = None;
                 let text = self
                     .i18n
                     .t("ErrorStartRouting")
@@ -319,6 +315,7 @@ impl AppController {
     }
 
     pub fn stop_routing(&mut self) {
+        self.pending_output_count = None;
         let stopping = self.i18n.t("Stopping").to_string();
         self.set_status(StatusLevel::Idle, stopping);
         match self.service.send(&Request::Stop) {
@@ -387,20 +384,6 @@ impl AppController {
         Ok(None)
     }
 
-    /// 设置页草稿与已保存配置是否存在差异。
-    ///
-    /// 有差异说明用户改了设置但还没点「保存」，GUI 据此给出提示，
-    /// 避免改了一半切走就丢了。
-    pub fn settings_dirty(&self) -> bool {
-        let saved = self.config_manager.handle().read().general.clone();
-        saved != self.draft_general
-    }
-
-    pub fn begin_settings_edit(&mut self) {
-        let cfg = self.config_manager.handle().read().clone();
-        self.draft_general = cfg.general;
-    }
-
     pub fn nav_pane_expanded(&self) -> bool {
         self.config_manager
             .handle()
@@ -453,7 +436,7 @@ impl AppController {
                 Output {
                     device_id: d.id.clone(),
                     enabled: existing.map(|o| o.enabled).unwrap_or(false),
-                    channel_mode: existing.and_then(|o| o.channel_mode.clone()),
+                    channel_mode: existing.and_then(|o| o.channel_mode),
                 }
             })
             .collect();
@@ -475,45 +458,27 @@ impl AppController {
             .collect()
     }
 
-    fn build_router_config(&mut self) -> Option<RouterConfig> {
-        let source_id = match &self.selected_source {
-            Some(id) if !id.is_empty() => id.clone(),
-            _ => {
-                let text = self.i18n.t("SelectSourceDevice").to_string();
-                self.set_status(StatusLevel::Warning, text);
-                return None;
-            }
-        };
-
+    /// 本地预校验：给用户即时的错误反馈。
+    ///
+    /// 真正的启动由服务线程执行，它调用的是同一个
+    /// `crate::router_config::build_router_config`，所以这里算出来的
+    /// 目标数量与实际启动的目标永远一致。
+    fn preview_router_config(&mut self) -> Option<RouterConfig> {
         let handle = self.config_manager.handle();
         let cfg = handle.read();
-        let targets: Vec<RouterTarget> = self
-            .devices
-            .iter()
-            .filter_map(|d| {
-                if d.id == source_id {
-                    return None;
-                }
-                cfg.outputs
-                    .iter()
-                    .find(|o| o.device_id == d.id && o.enabled)
-                    .map(|o| RouterTarget {
-                        device_id: d.id.clone(),
-                        channel_mode: ChannelMode::from_config(o.channel_mode.as_deref()),
-                    })
-            })
-            .collect();
-
-        if targets.is_empty() {
-            let text = self.i18n.t("SelectDevice").to_string();
-            self.set_status(StatusLevel::Warning, text);
-            return None;
+        match router_config::resolve_router_config(&cfg, &self.devices) {
+            Ok(router_cfg) => Some(router_cfg),
+            Err(RouterConfigError::NoSource) => {
+                let text = self.i18n.t("SelectSourceDevice").to_string();
+                self.set_status(StatusLevel::Warning, text);
+                None
+            }
+            Err(RouterConfigError::NoTargets) => {
+                let text = self.i18n.t("SelectDevice").to_string();
+                self.set_status(StatusLevel::Warning, text);
+                None
+            }
         }
-
-        Some(RouterConfig {
-            source_device_id: Some(source_id),
-            targets,
-        })
     }
 
     fn apply_running_config(&mut self) {
@@ -540,22 +505,244 @@ impl AppController {
             self.save_routing_config();
         }
     }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_core::com_service::device::DeviceState;
+    use config::config::{ChannelMode, Config};
 
-    fn start_auto_route_if_enabled(&mut self) {
-        if self.is_running {
-            return;
+    fn device(id: &str) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_string(),
+            friendly_name: id.to_string(),
+            state: DeviceState::Active,
+            channels: Some(2),
+            channel_mask: None,
+            is_default: false,
         }
-        let handle = self.config_manager.handle();
-        let cfg = handle.read().clone();
-        if !cfg.general.auto_route || cfg.source_device_id.is_empty() {
-            return;
+    }
+
+    /// 控制器的本地预校验必须与共享构造逻辑产出完全一致的 RouterConfig。
+    #[test]
+    fn controller_preview_matches_shared_builder() {
+        let (mut controller, _rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![
+                config::config::Output {
+                    device_id: "live".to_string(),
+                    enabled: true,
+                    channel_mode: Some(ChannelMode::LeftOnly),
+                },
+                config::config::Output {
+                    device_id: "gone".to_string(),
+                    enabled: true,
+                    channel_mode: None,
+                },
+            ];
+        });
+        controller.devices = vec![device("src"), device("live"), device("gone")];
+
+        let preview = controller.preview_router_config().expect("预校验应当成功");
+
+        let cfg = controller.config_manager.handle().read().clone();
+        let shared = router_config::resolve_router_config(&cfg, &controller.devices)
+            .expect("共享构造应当成功");
+
+        assert_eq!(
+            preview, shared,
+            "控制器侧必须与共享构造逻辑产出完全一致的 RouterConfig"
+        );
+        assert_eq!(preview.targets.len(), 2, "live 与 gone 都在线，都参与");
+    }
+
+    /// 预校验失败要给出对应的 i18n 提示，而不是静默返回。
+    #[test]
+    fn controller_preview_reports_missing_source() {
+        let (mut controller, _rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = String::new();
+            cfg.outputs = vec![config::config::Output {
+                device_id: "live".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        controller.devices = vec![device("src"), device("live")];
+
+        assert!(controller.preview_router_config().is_none());
+        assert_eq!(
+            controller.status_text,
+            controller.i18n.t("SelectSourceDevice")
+        );
+        assert_eq!(controller.status_level, StatusLevel::Warning);
+    }
+
+    #[test]
+    fn controller_preview_reports_no_targets() {
+        let (mut controller, _rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![config::config::Output {
+                device_id: "live".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        // 勾选的设备当前不在线 → 没有可用目标
+        controller.devices = vec![device("src")];
+
+        assert!(controller.preview_router_config().is_none());
+        assert_eq!(controller.status_text, controller.i18n.t("SelectDevice"));
+        assert_eq!(controller.status_level, StatusLevel::Warning);
+    }
+
+    /// 界面用的「已勾选输出数量」与路由目标的过滤规则必须一致
+    /// （都是「已勾选 ∧ 在线 ∧ 不是源设备」）。
+    ///
+    /// 这两处逻辑分布在渲染热路径（每帧调用）与路由构造里，
+    /// 合并成一次调用会让渲染路径分配内存，所以用测试守住它们的一致性。
+    #[test]
+    fn enabled_output_count_matches_router_config_targets() {
+        let (mut controller, _rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![
+                Output {
+                    device_id: "live".to_string(),
+                    enabled: true,
+                    channel_mode: None,
+                },
+                Output {
+                    device_id: "off".to_string(),
+                    enabled: false,
+                    channel_mode: None,
+                },
+                Output {
+                    device_id: "gone".to_string(),
+                    enabled: true,
+                    channel_mode: None,
+                },
+            ];
+        });
+        controller.devices = vec![device("src"), device("live"), device("off")];
+        controller.selected_source = Some("src".to_string());
+
+        let count = controller.enabled_output_count();
+
+        let cfg = controller.config_manager.handle().read().clone();
+        let targets = router_config::resolve_router_config(&cfg, &controller.devices)
+            .expect("共享构造应当成功");
+
+        assert_eq!(
+            count,
+            targets.targets.len(),
+            "界面计数与路由目标的过滤规则必须一致"
+        );
+    }
+
+    /// 造一个控制器：配置写在临时目录里，服务通道留一个接收端用来观察
+    /// 控制器到底发了哪些命令。
+    fn controller_with_config(
+        configure: impl FnOnce(&mut Config),
+    ) -> (
+        AppController,
+        std::sync::mpsc::Receiver<crate::bus::Command>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let manager = ConfigManager::load(Some(dir.path().to_path_buf())).expect("加载配置");
+        configure(&mut manager.handle().write());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let controller = AppController::new(manager, ServiceHandle::new(tx));
+        (controller, rx, dir)
+    }
+
+    fn snapshot(router_event: Option<RouterEvent>, event_seq: u64) -> StateSnapshot {
+        StateSnapshot {
+            running: matches!(router_event, Some(RouterEvent::Started)),
+            devices: Vec::new(),
+            router_event,
+            event_seq,
+            message: None,
+            hotkey_error: None,
         }
-        if !cfg.outputs.iter().any(|o| o.enabled) {
-            return;
-        }
-        // 真正启动由服务执行，它会自己读 settings.toml。
-        if let Err(e) = self.service.send(&Request::Start) {
-            log::error!("Auto route failed: {e}");
-        }
+    }
+
+    /// C8：最终态文案由服务确认启动后才写，发起启动时只写临时的"正在启动"。
+    #[test]
+    fn start_routing_waits_for_service_confirmation_before_final_text() {
+        let (mut controller, rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![config::config::Output {
+                device_id: "out1".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        controller.devices = vec![device("src"), device("out1")];
+        controller.selected_source = Some("src".to_string());
+
+        controller.start_routing();
+
+        // 发起启动：只有临时文案，没有"路由到 N 个设备"。
+        assert_eq!(controller.status_text, controller.i18n.t("Starting"));
+        assert!(
+            !controller.status_text.contains("1"),
+            "发起启动时不应出现最终态文案：{}",
+            controller.status_text
+        );
+        // 请求确实发出去了。
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::bus::Command::Ui(Request::Start))),
+            "应当向服务线程发出一次启动请求"
+        );
+
+        // 服务确认启动后才写最终态文案。
+        controller.apply_service_state(snapshot(Some(RouterEvent::Started), 1));
+        let expected = controller.i18n.t("RunningOn").replace("{count}", "1");
+        assert_eq!(controller.status_text, expected);
+        assert_eq!(controller.status_level, StatusLevel::Ok);
+    }
+
+    /// C8：启动失败后，之前预校验出来的目标数作废。
+    #[test]
+    fn failed_start_clears_pending_output_count() {
+        let (mut controller, _rx, _dir) = controller_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![config::config::Output {
+                device_id: "out1".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        controller.devices = vec![device("src"), device("out1")];
+        controller.selected_source = Some("src".to_string());
+
+        controller.start_routing();
+        controller.apply_service_state(snapshot(Some(RouterEvent::Failed), 1));
+        assert_eq!(controller.pending_output_count, None);
+
+        // 失败之后再来一次成功事件，计数应退回"当前勾选数"而不是用旧的。
+        controller.apply_service_state(snapshot(Some(RouterEvent::Started), 2));
+        assert_eq!(controller.pending_output_count, None);
+    }
+
+    /// C7：控制器不再重复触发「开机自动路由」——那件事只由服务线程做一次。
+    #[test]
+    fn applying_service_state_does_not_trigger_auto_route() {
+        let (mut controller, rx, _dir) = controller_with_config(|cfg| {
+            cfg.general.auto_route = true;
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![config::config::Output {
+                device_id: "out1".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+
+        controller.apply_service_state(snapshot(None, 1));
+
+        assert!(
+            rx.try_recv().is_err(),
+            "控制器不应再发启动请求（与服务线程的 auto_route 重复）"
+        );
     }
 }

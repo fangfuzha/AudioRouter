@@ -2,6 +2,7 @@
 
 pub const EN_MAP: &[(&str, &str)] = &[
     ("AppTitle", "AudioRouter"),
+    ("Home", "Home"),
     ("SourceDevice", "Source Device"),
     ("OutputDevices", "Output Devices"),
     ("Settings", "Settings"),
@@ -17,8 +18,6 @@ pub const EN_MAP: &[(&str, &str)] = &[
     ("StartMinimized", "Start Minimized"),
     ("AutoRoute", "Auto Route Audio on Startup"),
     ("SettingsTitle", "Settings"),
-    ("Save", "Save"),
-    ("Cancel", "Cancel"),
     ("Language", "Language"),
     ("Show", "Show"),
     ("Exit", "Exit"),
@@ -147,10 +146,22 @@ pub const EN_MAP: &[(&str, &str)] = &[
         "The close button and Ctrl+W hide the window; the tray icon, routing and hotkey keep running",
     ),
     ("DiagnosticsSection", "Diagnostics"),
+    ("AboutSection", "About"),
+    (
+        "AboutDescription",
+        "Routes audio from one Windows output device to multiple output devices at once.",
+    ),
+    (
+        "RuntimeSelfContained",
+        "Self-contained: no external framework package required",
+    ),
+    (
+        "RuntimeFrameworkDependent",
+        "Framework-dependent: uses the installed Microsoft.WindowsAppRuntime.2",
+    ),
     ("OpenConfigFolder", "Open Config Folder"),
     ("OpenLogFolder", "Open Log Folder"),
     ("VersionLabel", "Version"),
-    ("UnsavedChanges", "Unsaved changes"),
     ("TrayStart", "Start Routing"),
     ("TrayStop", "Stop Routing"),
     ("TrayStatusRunning", "Running · {count} output(s)"),

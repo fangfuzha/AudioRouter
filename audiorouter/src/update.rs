@@ -106,36 +106,31 @@ pub fn init_proxy_watcher() {
 /// 当用户在系统设置中开启/关闭代理或修改代理地址时，自动重新读取
 /// 并更新 `PROXY_CACHE`，实现热加载。使用阻塞式通知，CPU 占用极低。
 fn watch_proxy_registry() {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_NOTIFY,
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
         REG_NOTIFY_CHANGE_LAST_SET,
     };
+    use windows_core::HSTRING;
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
 
-    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-
-    let mut hkey: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
-    let status =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_NOTIFY, &mut hkey) };
-    if status != 0 {
-        log::warn!("Failed to open registry key for proxy notification: {status}");
+    let mut hkey = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_NOTIFY, &mut hkey) };
+    if !status.is_ok() {
+        log::warn!("Failed to open registry key for proxy notification: {status:?}");
         return;
     }
 
     log::info!("Proxy registry watcher started");
 
     loop {
-        // 阻塞等待注册表值变化（最后一个参数 0 = 同步阻塞）
-        // windows-sys 中 BOOL 是 i32 类型，0 = FALSE，非零 = TRUE
+        // 阻塞等待注册表值变化（fasynchronous = false，同步阻塞）
         let status = unsafe {
-            RegNotifyChangeKeyValue(hkey, 0, REG_NOTIFY_CHANGE_LAST_SET, std::ptr::null_mut(), 0)
+            RegNotifyChangeKeyValue(hkey, false, REG_NOTIFY_CHANGE_LAST_SET, None, false)
         };
 
-        if status != 0 {
-            log::warn!("RegNotifyChangeKeyValue failed: {status}, stopping watcher");
+        if !status.is_ok() {
+            log::warn!("RegNotifyChangeKeyValue failed: {status:?}, stopping watcher");
             break;
         }
 
@@ -152,14 +147,19 @@ fn watch_proxy_registry() {
         }
     }
 
-    unsafe { RegCloseKey(hkey) };
+    let _ = unsafe { RegCloseKey(hkey) };
 }
 
 /// 构造用于 API 请求的 agent（带连接超时与整体超时）。
+///
+/// `http_status_as_error(false)`：4xx/5xx 也作为普通响应返回，这样调用方
+/// 能读到配额头与响应体，把失败原因完整写进日志（只记一个状态码
+/// 对排查没帮助：403 可能是配额用尽，也可能是代理拦截）。
 fn build_agent() -> ureq::Agent {
     let config_builder = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(API_TIMEOUT));
+        .timeout_global(Some(API_TIMEOUT))
+        .http_status_as_error(false);
 
     let config_builder = apply_system_proxy(config_builder);
     config_builder.build().into()
@@ -169,10 +169,46 @@ fn build_agent() -> ureq::Agent {
 ///
 /// 下载可能持续数分钟，因此只设连接超时，不设整体超时。
 fn build_download_agent() -> ureq::Agent {
-    let config_builder = ureq::Agent::config_builder().timeout_connect(Some(CONNECT_TIMEOUT));
+    let config_builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        // 同 build_agent：让失败响应可读，便于日志记录原因。
+        .http_status_as_error(false);
 
     let config_builder = apply_system_proxy(config_builder);
     config_builder.build().into()
+}
+
+/// 当前生效的系统代理（没有则为 `None`）。
+///
+/// 优先读全局缓存（由 `init_proxy_watcher()` 维护、支持热更新）；
+/// 未初始化时（如单测）直接读注册表。
+fn current_system_proxy() -> Option<String> {
+    PROXY_CACHE
+        .get()
+        .and_then(|cache| cache.read().unwrap().clone())
+        .or_else(read_system_proxy)
+}
+
+/// 构造一个**完全绕过代理**的 agent。
+///
+/// 只用于「系统代理下更新检查全部失败」的兜底重试；它只影响这一次请求，
+/// 不会改动系统代理设置。
+fn build_direct_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(API_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// 构造一个**完全绕过代理**的下载 agent（不设整体超时，理由同 `build_download_agent`）。
+fn build_direct_download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 /// 把系统代理设置写入 ureq 配置。
@@ -184,10 +220,7 @@ fn apply_system_proxy(
     // 从全局缓存读取代理设置。
     // 缓存由 init_proxy_watcher() 初始化，后台线程自动监听变化并更新。
     // 如果未初始化（如单元测试），则直接读取注册表作为回退。
-    let proxy_url = PROXY_CACHE
-        .get()
-        .and_then(|cache| cache.read().unwrap().clone())
-        .or_else(read_system_proxy);
+    let proxy_url = current_system_proxy();
 
     if let Some(proxy_url) = proxy_url {
         match ureq::Proxy::new(&proxy_url) {
@@ -215,62 +248,56 @@ fn apply_system_proxy(
 ///
 /// 返回 `http://host:port` 格式的代理 URL，如果没有配置代理则返回 None。
 fn read_system_proxy() -> Option<String> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     };
+    use windows_core::HSTRING;
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let proxy_enable_name = HSTRING::from("ProxyEnable");
+    let proxy_server_name = HSTRING::from("ProxyServer");
 
-    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let proxy_enable_name = to_wide("ProxyEnable");
-    let proxy_server_name = to_wide("ProxyServer");
-
-    let mut hkey: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
-    let status =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if status != 0 {
+    let mut hkey = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_READ, &mut hkey) };
+    if !status.is_ok() {
         return None;
     }
 
     // 读取 ProxyEnable 判断是否启用代理
     let mut proxy_enable: u32 = 0;
     let mut len: u32 = std::mem::size_of::<u32>() as u32;
-    let mut typ: u32 = 0;
     unsafe {
-        RegQueryValueExW(
+        let _ = RegQueryValueExW(
             hkey,
-            proxy_enable_name.as_ptr(),
-            std::ptr::null(),
-            &mut typ,
-            &mut proxy_enable as *mut u32 as *mut u8,
-            &mut len,
+            &proxy_enable_name,
+            None,
+            None,
+            Some(&mut proxy_enable as *mut u32 as *mut u8),
+            Some(&mut len as *mut u32),
         );
     }
 
     if proxy_enable == 0 {
-        unsafe { RegCloseKey(hkey) };
+        let _ = unsafe { RegCloseKey(hkey) };
         return None;
     }
 
     // 读取 ProxyServer 获取代理地址
     let mut buf = [0u16; 512];
     let mut len = (buf.len() * 2) as u32;
-    let mut typ: u32 = 0;
     let status = unsafe {
         RegQueryValueExW(
             hkey,
-            proxy_server_name.as_ptr(),
-            std::ptr::null(),
-            &mut typ,
-            buf.as_mut_ptr() as *mut u8,
-            &mut len,
+            &proxy_server_name,
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len as *mut u32),
         )
     };
-    unsafe { RegCloseKey(hkey) };
+    let _ = unsafe { RegCloseKey(hkey) };
 
-    if status != 0 {
+    if !status.is_ok() {
         return None;
     }
 
@@ -380,17 +407,43 @@ pub fn check_for_updates() -> UpdateCheckResult {
         deployment_mode()
     );
 
-    for url in candidate_urls(&api_path) {
-        match fetch_release(&agent, &url) {
-            Ok(release) => return compare_release(release),
-            Err(e) => {
-                log::warn!("Update check via {url} failed: {e}");
-                last_error = e;
-            }
+    if let Some(result) = try_check_with(&agent, &api_path, &mut last_error) {
+        return result;
+    }
+
+    // 系统代理下全部失败：绕过代理再试一轮。
+    //
+    // 代理出口可能被 GitHub 限流（匿名 API 按出口 IP 计 60 次/小时），
+    // 也可能被拦截；直连往往还能用。这只影响本次请求，不改系统代理设置。
+    if current_system_proxy().is_some() {
+        log::warn!("更新检查在系统代理下全部失败，改为直连重试一轮");
+        let direct_agent = build_direct_agent();
+        if let Some(result) = try_check_with(&direct_agent, &api_path, &mut last_error) {
+            return result;
         }
     }
 
     UpdateCheckResult::Failed(last_error)
+}
+
+/// 用给定 agent 依次尝试官方地址与各镜像；任意一个成功就返回结果。
+///
+/// 全部失败时返回 `None`，并把最后一次错误写进 `last_error`。
+fn try_check_with(
+    agent: &ureq::Agent,
+    api_path: &str,
+    last_error: &mut String,
+) -> Option<UpdateCheckResult> {
+    for url in candidate_urls(api_path) {
+        match fetch_release(agent, &url) {
+            Ok(release) => return Some(compare_release(release)),
+            Err(e) => {
+                log::warn!("Update check via {url} failed: {e}");
+                *last_error = e;
+            }
+        }
+    }
+    None
 }
 
 /// 请求单个地址并解析 release JSON。
@@ -400,14 +453,85 @@ fn fetch_release(agent: &ureq::Agent, url: &str) -> Result<GithubRelease, String
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github.v3+json")
         .call()
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(code) => format!("HTTP {code}"),
-            other => format!("network error: {other}"),
-        })?;
+        .map_err(|e| format!("network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(http_failure(resp));
+    }
 
     resp.body_mut()
         .read_json()
         .map_err(|e| format!("parse response: {e}"))
+}
+
+/// 把一次失败响应整理成可诊断的错误文本。
+///
+/// 只记状态码对排查没帮助，所以尽量带出：
+/// - GitHub 的配额头（`x-ratelimit-remaining` / `x-ratelimit-reset` / `retry-after`）；
+/// - 响应体里 GitHub 给的原因（例如 `API rate limit exceeded for <IP>`）。
+fn http_failure(mut resp: ureq::http::Response<ureq::Body>) -> String {
+    let status = resp.status().as_u16();
+    // 先拷出需要的头，再读 body（读 body 要可变借用整个响应）。
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let remaining = header("x-ratelimit-remaining");
+    let reset = header("x-ratelimit-reset");
+    let retry_after = header("retry-after");
+
+    // 响应体最多读 4KB，足够拿到 GitHub 的 message 字段。
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(4096)
+        .read_to_string()
+        .unwrap_or_default();
+
+    format_http_failure(
+        status,
+        remaining.as_deref(),
+        reset.as_deref(),
+        retry_after.as_deref(),
+        &body,
+    )
+}
+
+/// 纯函数版本：便于单测，不依赖真实网络。
+fn format_http_failure(
+    status: u16,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    retry_after: Option<&str>,
+    body: &str,
+) -> String {
+    let mut msg = format!("HTTP {status}");
+
+    if remaining == Some("0") {
+        msg.push_str("（GitHub API 配额已用尽：匿名请求每小时 60 次，按出口 IP 计）");
+    }
+    if let Some(retry_after) = retry_after {
+        msg.push_str(&format!("，建议 {retry_after} 秒后重试"));
+    }
+    if let Some(reset) = reset {
+        msg.push_str(&format!("，配额重置时间戳 {reset}"));
+    }
+
+    let body = body.trim();
+    if !body.is_empty() {
+        // 截断时按字符边界，避免切坏 UTF-8。
+        let excerpt: String = body.chars().take(300).collect();
+        let ellipsis = if excerpt.len() < body.len() {
+            "…"
+        } else {
+            ""
+        };
+        msg.push_str(&format!("；响应：{excerpt}{ellipsis}"));
+    }
+
+    msg
 }
 
 /// 比较版本号并匹配安装包 asset。
@@ -502,7 +626,8 @@ fn mode_tag_version(release: &GithubRelease) -> String {
 ///
 /// 阻塞调用，应在后台线程中执行。
 ///
-/// 与更新检查一样依次尝试各镜像代理，全部失败才返回错误。
+/// 与更新检查一样依次尝试各镜像代理；若系统代理下全部失败，
+/// 再绕过代理重试一轮（与 `check_for_updates` 的兜底一致，不改系统代理设置）。
 pub fn download_installer(
     download_url: &str,
     progress: impl Fn(u64, u64),
@@ -510,17 +635,44 @@ pub fn download_installer(
     let agent = build_download_agent();
     let mut last_error = anyhow::anyhow!("download failed");
 
-    for url in candidate_urls(download_url) {
-        match download_from(&agent, &url, &progress) {
-            Ok(path) => return Ok(path),
-            Err(e) => {
-                log::warn!("Download via {url} failed: {e}");
-                last_error = e;
-            }
+    if let Some(path) = try_download_with(&agent, download_url, &progress, &mut last_error) {
+        return Ok(path);
+    }
+
+    // 系统代理下全部失败：绕过代理再试一轮。
+    // 代理出口被限流 / 拦截时直连往往还能用；这只影响本次下载。
+    if current_system_proxy().is_some() {
+        log::warn!("下载在系统代理下全部失败，改为直连重试一轮");
+        let direct_agent = build_direct_download_agent();
+        if let Some(path) =
+            try_download_with(&direct_agent, download_url, &progress, &mut last_error)
+        {
+            return Ok(path);
         }
     }
 
     Err(last_error)
+}
+
+/// 用给定 agent 依次尝试官方地址与各镜像；任意一个成功就返回本地路径。
+///
+/// 全部失败时返回 `None`，并把最后一次错误写进 `last_error`。
+fn try_download_with(
+    agent: &ureq::Agent,
+    download_url: &str,
+    progress: &impl Fn(u64, u64),
+    last_error: &mut anyhow::Error,
+) -> Option<PathBuf> {
+    for url in candidate_urls(download_url) {
+        match download_from(agent, &url, progress) {
+            Ok(path) => return Some(path),
+            Err(e) => {
+                log::warn!("Download via {url} failed: {e}");
+                *last_error = e;
+            }
+        }
+    }
+    None
 }
 
 /// 从单个地址下载安装包到临时目录。
@@ -534,6 +686,12 @@ fn download_from(
         .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| anyhow::anyhow!("download failed: {e}"))?;
+
+    // agent 配置了 http_status_as_error(false)：非 2xx 也是 Ok，必须自己拦。
+    // 否则会把 403/404 的错误页当成安装包写进临时文件。
+    if !resp.status().is_success() {
+        anyhow::bail!("{}", http_failure(resp));
+    }
 
     // headers() 在 into_body() 之前调用,避免 move 后丢失元数据
     let total_size: u64 = resp
@@ -636,41 +794,68 @@ fn updates_tmp_dir() -> std::path::PathBuf {
 /// `AudioRouter-Setup-*.exe` 文件。上次更新安装完成后安装包仍残留
 /// 在临时目录，新版本启动时负责清理，避免文件累积占用磁盘。
 ///
-/// 清理失败只记录日志不中断启动。
+/// 清理在后台 detached 线程中执行（重试最多多等几秒，不能阻塞主线程的
+/// 托盘 / UI 启动）；清理失败只记录日志不中断任何东西，下次启动还会再试。
+///
+/// 为什么要重试：更新时安装程序（Inno Setup，/VERYSILENT）以
+/// `nowait postinstall` 拉起新应用，Setup.exe 在新应用启动后仍短暂存活
+/// ——它就是下载的安装包本体，文件被锁住。第一次启动清理必然失败，要等
+/// Setup.exe 退出后的下次启动才删得掉；这里在同一启动内先重试几次，尽量
+/// 当场删掉。
 pub fn cleanup_old_installers() {
-    let dir = updates_tmp_dir();
-    if !dir.exists() {
-        return;
-    }
+    std::thread::spawn(|| {
+        const MAX_ATTEMPTS: u32 = 5;
+        const RETRY_DELAY_MS: u64 = 1500;
 
-    let mut cleaned = 0;
-    let mut failed = 0;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with(INSTALLER_PATTERN) && name.ends_with(".exe") {
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {
-                            log::info!("Removed old installer: {}", path.display());
-                            cleaned += 1;
-                        }
-                        Err(e) => {
-                            log::warn!("Failed to remove {}: {e}", path.display());
-                            failed += 1;
+        let dir = updates_tmp_dir();
+        if !dir.exists() {
+            return;
+        }
+
+        let mut cleaned = 0;
+        let mut failed = 0;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(INSTALLER_PATTERN) && name.ends_with(".exe") {
+                        // 文件可能被仍在运行的安装程序锁住，最多重试 5 次。
+                        for attempt in 1..=MAX_ATTEMPTS {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    log::info!("Removed old installer: {}", path.display());
+                                    cleaned += 1;
+                                    break;
+                                }
+                                Err(e) if attempt < MAX_ATTEMPTS => {
+                                    log::debug!(
+                                        "Attempt {}/{}: failed to remove {}: {e}, retrying...",
+                                        attempt,
+                                        MAX_ATTEMPTS,
+                                        path.display()
+                                    );
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        RETRY_DELAY_MS,
+                                    ));
+                                }
+                                Err(e) => {
+                                    log::warn!("Failed to remove {}: {e}", path.display());
+                                    failed += 1;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    if cleaned > 0 || failed > 0 {
-        log::info!(
-            "Installer cleanup: {cleaned} removed, {failed} failed in {}",
-            dir.display()
-        );
-    }
+        if cleaned > 0 || failed > 0 {
+            log::info!(
+                "Installer cleanup: {cleaned} removed, {failed} failed in {}",
+                dir.display()
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -746,18 +931,23 @@ mod tests {
     #[test]
     #[ignore = "requires network access"]
     fn downloads_latest_installer() {
-        let agent = build_agent();
         let api_path =
             format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
 
+        // 与产品代码一致：先走系统代理，全部失败再直连。
         let mut latest = None;
-        for url in candidate_urls(&api_path) {
-            match fetch_release(&agent, &url) {
-                Ok(release) => {
-                    latest = Some(release);
-                    break;
+        for agent in [build_agent(), build_direct_agent()] {
+            for url in candidate_urls(&api_path) {
+                match fetch_release(&agent, &url) {
+                    Ok(release) => {
+                        latest = Some(release);
+                        break;
+                    }
+                    Err(e) => eprintln!("release fetch via {url} failed: {e}"),
                 }
-                Err(e) => eprintln!("release fetch via {url} failed: {e}"),
+            }
+            if latest.is_some() {
+                break;
             }
         }
         let release = latest.expect("failed to fetch the latest release");
@@ -778,5 +968,67 @@ mod tests {
 
         // 清理，避免临时目录里堆积安装包。
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 403 时日志要能看出「配额用尽」，而不是只有一个状态码。
+    #[test]
+    fn http_failure_explains_rate_limit() {
+        let msg = format_http_failure(
+            403,
+            Some("0"),
+            Some("1797150637"),
+            None,
+            "{\"message\":\"API rate limit exceeded for 54.238.5.255.\"}",
+        );
+
+        assert!(msg.starts_with("HTTP 403"), "msg: {msg}");
+        assert!(msg.contains("配额已用尽"), "msg: {msg}");
+        assert!(msg.contains("1797150637"), "msg: {msg}");
+        assert!(msg.contains("54.238.5.255"), "msg: {msg}");
+    }
+
+    /// 没有诊断信息时只保留状态码，不要输出多余的空内容。
+    #[test]
+    fn http_failure_without_details_is_just_the_status() {
+        assert_eq!(format_http_failure(404, None, None, None, "  "), "HTTP 404");
+    }
+
+    /// Retry-After 有值时要提示多久后重试。
+    #[test]
+    fn http_failure_includes_retry_after() {
+        let msg = format_http_failure(429, None, None, Some("60"), "");
+        assert!(msg.contains("建议 60 秒后重试"), "msg: {msg}");
+    }
+
+    /// 超长响应体要截断，且不能切坏多字节字符。
+    #[test]
+    fn http_failure_truncates_long_body_on_char_boundary() {
+        let body = "中".repeat(400);
+        let msg = format_http_failure(500, None, None, None, &body);
+
+        assert!(msg.ends_with('…'), "msg 末尾: {}", &msg[msg.len() - 10..]);
+        // 300 个「中」+ 前缀 + 省略号，远远短于原文。
+        assert!(msg.chars().count() < 400, "没有截断");
+    }
+
+    /// 配额没耗尽时（remaining > 0）不要误报「配额用尽」。
+    #[test]
+    fn http_failure_does_not_claim_rate_limit_when_remaining() {
+        let msg = format_http_failure(500, Some("42"), None, None, "server error");
+        assert!(!msg.contains("配额已用尽"), "msg: {msg}");
+        assert!(msg.contains("server error"), "msg: {msg}");
+    }
+
+    /// 真实网络下跑一次更新检查：验证「系统代理失败后直连兜底」确实生效。
+    ///
+    /// 依赖本机网络环境，故默认 ignore。跑法：
+    /// `cargo test -p audiorouter --bin AudioRouter -- --ignored update_check_against_real_release`
+    #[test]
+    #[ignore = "requires network access"]
+    fn update_check_against_real_release() {
+        match check_for_updates() {
+            UpdateCheckResult::Failed(e) => panic!("更新检查失败（含直连兜底）：{e}"),
+            other => println!("更新检查成功：{other:?}"),
+        }
     }
 }

@@ -26,8 +26,6 @@ use parking_lot::Mutex;
 /// UI 线程发给服务线程的请求。
 #[derive(Debug, Clone)]
 pub enum Request {
-    /// 心跳，用于确认通道仍然可用。
-    Ping,
     /// 索取当前完整状态快照。
     State,
     /// 按当前配置启动（已在运行则先停再启）。
@@ -56,8 +54,6 @@ pub enum RouterEvent {
 pub struct StateSnapshot {
     /// 路由是否正在运行。
     pub running: bool,
-    /// 当前实际输出到多少个设备。
-    pub output_count: usize,
     /// 当前枚举到的输出设备列表。
     pub devices: Vec<DeviceInfo>,
     /// 最近一次路由事件。
@@ -75,8 +71,6 @@ pub struct StateSnapshot {
 pub enum ServerMessage {
     /// 完整状态快照。
     State(Box<StateSnapshot>),
-    /// 错误（路由失败、设备枚举失败等）。
-    Error { message: String },
 }
 
 /// 托盘菜单命令。

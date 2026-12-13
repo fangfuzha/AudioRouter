@@ -1,8 +1,7 @@
 # AudioRouter 自包含部署的 WindowsAppRuntime 运行时文件清单
 #
-# 来源：windows-rs 仓库 crates/libs/reactor-setup/assets/runtime.txt
-#       @ a48e42ebe507985f2f474c4007fe8db2141371a4
-#       （即上游 windows-reactor-setup 内置的运行时清单）
+# 来源：crates.io 的 windows-reactor-setup 0.101.0 内置的 assets/runtime.txt
+#       （上游 windows-rs 仓库 crates/libs/reactor-setup/assets/runtime.txt 同源）
 # 用途：scripts/build-installer.ps1 从 Microsoft.WindowsAppSDK.Runtime 的
 #       nupkg -> MSIX 里按本清单抽取文件，组装安装包的 staging 目录。
 #

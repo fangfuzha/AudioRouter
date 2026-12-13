@@ -358,3 +358,21 @@ jobs:
           fail_on_unmatched_files: false
           generate_release_notes: true
           name: AudioRouter ${{ env.RELEASE_TAG }}
+          # Release 页面必须解释两个安装包的区别（规范见 docs/release.md）。
+          # append_body：重跑 workflow 时保留已有正文，不被自动生成的说明覆盖。
+          append_body: true
+          body: |
+            ## 安装包怎么选
+
+            两个安装包**功能完全一样**，只是 Windows App SDK 运行时的来源不同：
+
+            - **`AudioRouter-Setup-${{ env.RELEASE_VERSION }}-x64.exe`（自包含，推荐）**
+              含整套运行库，装完即用，不需要另外安装任何东西。
+            - **`AudioRouter-Setup-${{ env.RELEASE_VERSION }}-x64-fd.exe`（框架依赖）**
+              只含引导程序，体积小得多，要求系统已安装 Windows App Runtime 2.x。
+              适合企业统一分发运行时等场景。
+
+            不确定就选**自包含**。两个包共用同一个应用标识，同一台机器只能装一个；
+            自动更新会沿着你当前这条安装包路线走（自包含升级后仍是自包含，
+            框架依赖升级后仍是框架依赖），不会互相替换。
+

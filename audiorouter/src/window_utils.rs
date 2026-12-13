@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use app_core::window_placement::WindowRect;
 use parking_lot::Mutex;
+use windows_reactor::WindowPlacement;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -13,16 +14,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcW, DefWindowProcW, EnumWindows, FlashWindowEx,
     GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, FLASHWINFO, FLASHW_ALL, GWLP_WNDPROC, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WINDOWPLACEMENT,
-    WM_APP, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    FLASHWINFO, FLASHW_ALL, GWLP_WNDPROC, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_KEYUP, WM_NCDESTROY, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// `SC_KEYMENU`：Alt（或 F10）触发的系统菜单命令。
 const SC_KEYMENU: usize = 0xF100;
+
+/// 主窗口标题。
+///
+/// 两处靠它隐式耦合：`ui_host` 建窗口时设置标题，本模块在 `EnumWindows`
+/// 回调里按标题认出主窗口。提为常量后改标题只需改这一处——否则窗口查找
+/// 会静默失效（找不到窗口 → 托盘显示 / Ctrl+W 全部失灵）。
+pub const APP_WINDOW_TITLE: &str = "AudioRouter";
 
 static CACHED_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// 主窗口句柄（钩好之后记住，避免每帧重新枚举窗口）。
@@ -139,8 +146,6 @@ impl SubclassRegistry {
 
 /// 全局登记表。生产代码只在 UI 线程（渲染回调与窗口过程）上访问它。
 static REGISTRY: SubclassRegistry = SubclassRegistry::new();
-/// 窗口位置是否已经恢复（或本来就没有需要恢复的值）。
-static PLACEMENT_RESTORED: AtomicBool = AtomicBool::new(false);
 
 /// 快捷键捕获的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +181,7 @@ unsafe extern "system" fn enum_callback(hwnd: HWND, _lparam: LPARAM) -> i32 {
     let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
     if len > 0 {
         let text = String::from_utf16_lossy(&buf[..len as usize]);
-        if text == "AudioRouter" {
+        if text == APP_WINDOW_TITLE {
             CACHED_HWND.store(hwnd, Ordering::SeqCst);
             return 0;
         }
@@ -252,6 +257,20 @@ unsafe extern "system" fn subclass_wndproc(
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         if let Some(result) = handle_capture_key(wparam as u32) {
             return result;
+        }
+
+        // Ctrl+W 关闭窗口。
+        //
+        // 旧版用的是 reactor 的 `keyboard_accelerator`，但 0.101 的
+        // `AcceleratorKey` 只枚举了方向键 / 数字键 / 少量字母，没有 W，
+        // 且 `key_accelerators` 只能挂在 Button / Grid 上。因此改在窗口
+        // 过程里直接判定，效果等价且不依赖框架的加速键实现。
+        if msg == WM_KEYDOWN && wparam as u32 == 'W' as u32 {
+            let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+            if ctrl_down {
+                close_window();
+                return 0;
+            }
         }
     }
 
@@ -731,62 +750,35 @@ fn current_normal_rect(hwnd: HWND) -> Option<WindowRect> {
     rect.is_valid().then_some(rect)
 }
 
-/// 恢复上次保存的窗口位置与大小。
+/// 启动时要恢复的窗口位置与大小（物理屏幕像素）。
 ///
-/// 窗口由框架按默认尺寸创建，这里在窗口就绪后把它移动到上次的位置。
+/// 必须在**窗口打开之前**读出来，并交给框架的
+/// `WindowVisuals::initial_placement`：框架会在窗口第一次显示之前
+/// 就把它摆到记忆的位置，窗口一出现就在那里，不会先出现在默认位置、
+/// 过一会儿再跳过去。
+///
+/// 以前的做法是「窗口显示后再用 SetWindowPos 挪过去」，那次挪动要等
+/// 下一次重绘才会发生；而 0.101 只在组件状态变化时才重绘，于是挪动
+/// 常常要等到下一次状态变化（实测是启动后的更新检查返回）才发生，
+/// 窗口会先停在默认位置好几秒。
+///
 /// 如果保存的位置已经落在虚拟屏幕之外（显示器被拔掉、分辨率变更），
 /// 则放弃恢复，避免窗口“消失”在屏幕外。
 ///
-/// 返回 `true` 表示恢复流程已结束（成功恢复或本来就没有保存值），
-/// 返回 `false` 表示窗口还没就绪，调用方可以稍后重试。
-pub fn restore_window_placement() -> bool {
-    if PLACEMENT_RESTORED.load(Ordering::SeqCst) {
-        return true;
-    }
-
-    let Some(rect) = app_core::window_placement::load_window_placement() else {
-        // 没有保存过位置，无需恢复。
-        PLACEMENT_RESTORED.store(true, Ordering::SeqCst);
-        return true;
-    };
-    let Some(hwnd) = find_hwnd() else {
-        // 窗口还没创建好，下次再试。
-        return false;
-    };
-    let Some((x, y)) = clamp_to_virtual_screen(rect) else {
-        log::warn!("Saved window placement {rect:?} is outside the virtual screen, ignoring");
-        PLACEMENT_RESTORED.store(true, Ordering::SeqCst);
-        return true;
-    };
-
-    let ok = unsafe {
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            rect.width,
-            rect.height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
-    if ok == 0 {
-        log::warn!("SetWindowPos failed while restoring window placement");
-        PLACEMENT_RESTORED.store(true, Ordering::SeqCst);
-        if rect.maximized {
-            unsafe {
-                ShowWindow(hwnd, SW_MAXIMIZE);
-            }
-        }
-        return true;
-    }
-    PLACEMENT_RESTORED.store(true, Ordering::SeqCst);
-    log::info!(
-        "Restored window placement: {x},{y} {}x{}",
-        rect.width,
-        rect.height
-    );
-    true
+/// 保存的矩形始终是「还原后」的大小：窗口当时是最大化的话，
+/// `maximized` 标记为真，框架会先按这个大小还原，再把窗口最大化。
+pub fn initial_window_placement() -> Option<WindowPlacement> {
+    let rect = app_core::window_placement::load_window_placement()?;
+    let (x, y) = clamp_to_virtual_screen(rect)?;
+    Some(WindowPlacement {
+        x,
+        y,
+        width: rect.width,
+        height: rect.height,
+        // 保存的矩形始终是「还原后」的大小，最大化状态单独记一个标记：
+        // 框架会用这个大小还原窗口，再按标记把它最大化。
+        maximized: rect.maximized,
+    })
 }
 
 /// 把保存的矩形夹到虚拟屏幕范围内。

@@ -35,10 +35,13 @@ use config::ConfigManager;
 mod app;
 mod desktop;
 mod events;
+mod logging;
 mod pane_bg_override;
 mod runtime;
+mod text_metrics;
 mod ui_host;
 mod update;
+mod views;
 mod window_utils;
 
 /// 资源路径解析（托盘、更新包都用得到）。
@@ -127,8 +130,9 @@ fn init_logger() {
     let mut builder = env_logger::Builder::from_env(env);
     builder
         .filter_module("icu_segmenter", log::LevelFilter::Off)
-        .format_timestamp_micros()
-        .format_module_path(true);
+        // 自定义格式：时间戳用本机当地时间（env_logger 自带的 humantime 时间戳
+        // 固定是 UTC，没有本地时区开关）。其余布局与 env_logger 默认格式一致。
+        .format(logging::format);
 
     // 仅 release 模式（windows_subsystem = "windows"）需要重定向到文件；
     // debug 模式下保留 stderr，便于开发时直接查看。
@@ -184,7 +188,7 @@ fn init_logger() {
 /// 只有框架依赖部署模式会用到它（引导失败时要弹官方安装界面），
 /// 自包含模式没有这个调用点。
 #[cfg_attr(not(feature = "framework-dependent"), allow(dead_code))]
-fn show_fatal_error(message: &str) {
+pub(crate) fn show_fatal_error(message: &str) {
     let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     let title: Vec<u16> = "AudioRouter"
         .encode_utf16()
@@ -204,22 +208,10 @@ fn show_fatal_error(message: &str) {
 fn main() -> Result<()> {
     init_logger();
 
-    // 框架依赖部署模式：把 WindowsAppRuntime 框架包挂到当前进程上。
-    // 系统上没装对应版本的运行时时，bootstrapper 会弹出官方的快速安装
-    // 界面让用户一键安装；装好后流程继续，界面上不会看到任何运行时文件。
-    //
-    // 必须放在创建任何 XAML 对象之前，否则框架还没挂上就会失败。
-    #[cfg(feature = "framework-dependent")]
-    {
-        if let Err(e) = windows_reactor::bootstrap() {
-            log::error!("WindowsAppRuntime 引导失败: {e}");
-            show_fatal_error(&format!(
-                "无法启动 Windows App Runtime。\n\n{e}\n\n请安装 Windows App Runtime 后重试。"
-            ));
-            return Ok(());
-        }
-        log::info!("WindowsAppRuntime bootstrap 完成（框架依赖模式）");
-    }
+    // 框架依赖部署模式：WindowsAppRuntime 框架包由 reactor 在创建窗口时
+    // 自动挂载（windows-reactor 0.101 起不再暴露独立的 bootstrap()）。
+    // 系统上没装对应版本的运行时时，reactor 会弹出官方的快速安装界面
+    // 让用户一键安装；引导失败时错误由 UI 线程返回，在 ui_host 里提示。
 
     // 单实例检测：如果已有实例在运行，让它显示控制面板后自己退出。
     // _mutex_handle 必须保活到 main 结束，进程退出时 OS 自动释放互斥量。

@@ -10,10 +10,13 @@ fn main() {
     // 注意：这两个函数都会往 target 目录拷文件（自包含拷整个运行时，框架依赖
     // 拷 bootstrapper）。这是 build script 的副作用，sccache 命中时不会发生 ——
     // 所以打包脚本不依赖它们，自己从 nupkg/MSIX 准备运行时。
+    // windows-reactor 0.101 的部署模式是运行时自动探测的：
+    // - exe 里嵌了 app.manifest（带 self-contained 标记）→ 走自包含；
+    // - 否则走框架依赖，由 reactor 自动 AddPackageDependency。
+    // 所以这里只有自包含模式需要 setup crate 干活；框架依赖模式不需要
+    // 再拷贝 bootstrapper —— 0.101 已把它内联进 runtime 启动流程。
     let framework_dependent = std::env::var_os("CARGO_FEATURE_FRAMEWORK_DEPENDENT").is_some();
-    if framework_dependent {
-        windows_reactor_setup::as_framework_dependent();
-    } else {
+    if !framework_dependent {
         windows_reactor_setup::as_self_contained();
     }
 

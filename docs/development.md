@@ -52,19 +52,19 @@ cargo build --release -p audiorouter    # release 模式构建
 # 静态检查（CI 也跑这几步）
 cargo fmt --check                                        # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # lint
-cargo test --workspace --lib                             # 单元测试
+cargo test --locked --workspace                        # 与 CI 一致（含 bin/集成/doc 测试）
 
 # 打安装包（详见 packaging.md）
 .\scripts\build-installer.ps1 -Version 0.4.0
 ```
 
-CI 在 `windows-latest` 上跑 `lint` 与 `test` 两个并行 job，外加一个
-`size-guard` job 阻断大文件提交。发版流程见 [release.md](release.md)。
+CI 在 `windows-latest` 上跑 `lint` 与 `test` 两个并行 job（外加 `size-guard`），
+两者都不构建 exe（`clippy --all-targets` 只覆盖类型检查）。发版流程见 [release.md](release.md)。
 
 ## 调试技巧
 
 - **release 模式日志**：`%LOCALAPPDATA%\AudioRouter\logs\AudioRouter.log`，
-  超过 5 MiB 自动 rotate 到 `.old`。
+  日志过长会自动 rotate 到 `.old`。
 - **dev 模式日志**：直接走 stderr（因为有控制台）。
 - **音频路由卡死**：log 里搜 `invalidated` / `Restart attempt`，通常意味着
   设备热插拔或格式切换，worker 会自动重试 10 次。

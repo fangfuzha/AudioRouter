@@ -27,6 +27,20 @@ pushing a `v*` tag and uploads an Inno Setup installer to a GitHub Release.
    手动触发用的是 **main 分支上的 workflow 文件**，但构建内容仍然取自
    tag（`Checkout release tag` 步骤会 fetch 并 checkout 该 tag）。
 
+### Release 页面正文规范
+
+**每个 Release 的网页介绍都必须解释两个安装包的区别**（自包含 vs 框架依赖），
+不能只靠文件名让用户猜：
+
+- 正文由 `release-windows.yml` 里 `Upload Release Asset` 步骤的 `body`
+  输入提供。GitHub API 的语义是：开启 `generate_release_notes` 时，
+  `body` 会被**前置**在自动生成的提交说明之前；重跑 workflow 时
+  `append_body: true` 保证不覆盖已发布的正文。
+- 正文要写清：功能完全一样、只是运行时来源不同；自包含推荐、框架依赖要求系统
+  已装 Windows App Runtime 2.x；两个包共用同一应用标识只能装一个；自动更新
+  沿当前安装包路线走、不会互相替换。
+- 改正文时同步更新 `README.md` 的安装包表格，两处说法必须一致。
+
 已发布的版本历史见 `git tag --sort=-creatordate`。
 
 ## CI 与 Release 工作流

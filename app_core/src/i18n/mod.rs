@@ -101,19 +101,6 @@ impl I18n {
     }
 }
 
-/// 翻译宏，便捷调用
-#[macro_export]
-macro_rules! t {
-    ($i18n:expr, $key:expr) => {
-        $i18n.t($key)
-    };
-    ($i18n:expr, $key:expr, $($args:tt)*) => {{
-        let _ = ($i18n, $key);
-        // 带参数翻译暂不支持直接格式化，可用 format! + t 组合
-        compile_error!("Parameterized i18n not supported yet, use format!() manually");
-    }};
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

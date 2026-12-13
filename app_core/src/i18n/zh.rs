@@ -2,6 +2,7 @@
 
 pub const ZH_MAP: &[(&str, &str)] = &[
     ("AppTitle", "AudioRouter"),
+    ("Home", "主页"),
     ("SourceDevice", "源设备"),
     ("OutputDevices", "输出设备"),
     ("Settings", "设置"),
@@ -17,8 +18,6 @@ pub const ZH_MAP: &[(&str, &str)] = &[
     ("StartMinimized", "启动时最小化"),
     ("AutoRoute", "启动时自动路由"),
     ("SettingsTitle", "设置"),
-    ("Save", "保存设置"),
-    ("Cancel", "取消"),
     ("Language", "语言"),
     ("Show", "显示"),
     ("Exit", "退出"),
@@ -120,10 +119,19 @@ pub const ZH_MAP: &[(&str, &str)] = &[
         "关闭按钮与 Ctrl+W 都会把窗口隐藏到托盘，托盘图标、路由与全局热键继续运行",
     ),
     ("DiagnosticsSection", "诊断"),
+    ("AboutSection", "关于此应用"),
+    (
+        "AboutDescription",
+        "把 Windows 输出设备的音频同时路由到多个输出设备。",
+    ),
+    ("RuntimeSelfContained", "自包含部署：不依赖外部框架包"),
+    (
+        "RuntimeFrameworkDependent",
+        "框架依赖：使用系统已安装的 Microsoft.WindowsAppRuntime.2",
+    ),
     ("OpenConfigFolder", "打开配置目录"),
     ("OpenLogFolder", "打开日志目录"),
     ("VersionLabel", "版本"),
-    ("UnsavedChanges", "有未保存的修改"),
     ("TrayStart", "启动路由"),
     ("TrayStop", "停止路由"),
     ("TrayStatusRunning", "运行中 · {count} 个输出"),

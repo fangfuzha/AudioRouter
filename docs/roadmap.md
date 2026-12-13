@@ -1,7 +1,7 @@
 # 长期待办与已知缺口
 
-> `TODO.md` 之外的长期项。按 AGENTS.md 的 `High-Priority Remaining Work`
-> 整理，并补上文档拆分时同步记录的其他缺口。
+> `TODO.md` 之外的长期项。整理自 AGENTS.md 精简前的待办清单（已删除的
+> `High-Priority Remaining Work` 一节），并补上文档拆分时同步记录的其他缺口。
 
 ## 1. TODO.md items
 
@@ -11,15 +11,15 @@
   to exercise fetch + download against the real latest release. The
   installer handoff itself (`launch_installer_and_quit`) still needs a
   human pass: it installs over the running build.
-- Multi-channel routing (5.1 → stereo downmix) is out of scope per
-  the existing `decode_channel_mask` parsing in
-  `audio_core/src/utils.rs`.
+- Multi-channel routing (5.1 → stereo downmix) is out of scope: the
+  pipeline passes the device's native mix format through and never
+  downmixes.
 
-## 2. Single `windows` version
+## 2. Single `windows` version（已解决）
 
-`windows-reactor` git rev is the
-last holdout pulling the workspace's `windows 0.62` line; pin or
-vendor once a stable release is published.
+工作区已统一到 `windows` / `windows-core` / `windows-reactor` 0.101（crates.io），
+不再有 0.62 线残留；WindowsAppRuntime 2.6.4 四件套钉死见
+[packaging.md](packaging.md)。原「pin 或 vendor git rev」待办随 crates.io 迁移关闭。
 
 ## 3. 窗口句柄改由框架提供
 

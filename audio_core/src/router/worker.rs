@@ -26,17 +26,18 @@ pub enum WorkerEvent {
     Failed(String),
 }
 
-pub fn run_worker<F>(
+/// 音频包回调类型。`None` 表示调用方不要 PCM 数据（如 `Router::start`），
+/// worker 将跳过 f32 转换热路径。
+type PacketCallback = dyn Fn(&[f32], u32, u16) + Send + Sync;
+
+pub fn run_worker(
     cfg: RouterConfig,
-    cb: Arc<F>,
+    cb: Option<Arc<PacketCallback>>,
     stop_rx: mpsc::Receiver<()>,
     ready_tx: mpsc::Sender<Result<()>>,
     event_tx: mpsc::Sender<WorkerEvent>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<WorkerEvent>>>>,
-) -> Result<()>
-where
-    F: Fn(&[f32], u32, u16) + Send + Sync + 'static,
-{
+) -> Result<()> {
     let result = setup_and_run_routing(cfg, cb, stop_rx, ready_tx, event_tx, subscribers);
     if let Err(e) = &result {
         log::error!("Router worker exited with error: {e:?}");
@@ -44,17 +45,14 @@ where
     result
 }
 
-fn setup_and_run_routing<F>(
+fn setup_and_run_routing(
     cfg: RouterConfig,
-    cb: Arc<F>,
+    cb: Option<Arc<PacketCallback>>,
     stop_rx: mpsc::Receiver<()>,
     ready_tx: mpsc::Sender<Result<()>>,
     event_tx: mpsc::Sender<WorkerEvent>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<WorkerEvent>>>>,
-) -> Result<()>
-where
-    F: Fn(&[f32], u32, u16) + Send + Sync + 'static,
-{
+) -> Result<()> {
     let _com = ComApartment::mta().map_err(|e| anyhow::anyhow!("CoInitializeEx failed: {e:?}"))?;
 
     // 首次初始化
@@ -81,7 +79,7 @@ where
     let mut current_init = init_res;
 
     loop {
-        let loop_result = event_loop(&mut current_init, &current_mix, cb.as_ref(), &stop_rx);
+        let loop_result = event_loop(&mut current_init, &current_mix, cb.as_deref(), &stop_rx);
 
         // 无论 event_loop 返回 Ok 还是 Err，都要 finalize 当前资源
         let _ = finalize_router(&current_setup);
@@ -167,8 +165,7 @@ where
     }
 }
 
-/// 发送 worker 事件：先写入内部通道（供 poll_events 消费），
-/// 再广播给所有订阅者（供 GUI 阻塞接收）。
+/// 发送 worker 事件：广播给所有订阅者（供 GUI 阻塞接收）。
 ///
 /// 订阅者接收端被 drop 后会自动从列表中移除。
 fn send_event(
@@ -201,15 +198,12 @@ fn setup_and_initialize(
     Ok((setup_res, mix_format, init_res))
 }
 
-fn event_loop<F>(
+fn event_loop(
     init_res: &mut RouterInitialized,
     mix_format: &MixFormat,
-    cb: &F,
+    cb: Option<&PacketCallback>,
     stop_rx: &mpsc::Receiver<()>,
-) -> Result<()>
-where
-    F: Fn(&[f32], u32, u16) + Send + Sync + 'static,
-{
+) -> Result<()> {
     loop {
         match stop_rx.recv_timeout(Duration::from_millis(3)) {
             Ok(()) => break,

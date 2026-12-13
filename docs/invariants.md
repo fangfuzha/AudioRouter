@@ -28,17 +28,17 @@
 
 ## 二、Rust / `windows` crate API
 
-- **`#[implement]` macro wrapper name** (windows 0.62+): the macro
+- **`#[implement]` macro wrapper name** (windows 0.101): the macro
   generates a `<OriginalName>_Impl` newtype. Manual `impl <Trait>_Impl`
   blocks must target the wrapper, **not** the original name. See
   `audio_core/src/device_watcher.rs` `NotificationClient_Impl`.
-- **`PROPVARIANT` internals are not visible** in `windows 0.62`+;
+- **`PROPVARIANT` internals are not visible** in `windows 0.101`;
   use `PropVariantToStringAlloc` from
   `windows::Win32::System::Com::StructuredStorage` rather than
   dereferencing the transparent newtype.
 - **`CoInitializeEx` returns `HRESULT`**, not `Result<(), Error>`, in
-  `windows 0.62`+ — see `ComApartment::mta()` in
-  `audio_core/src/router/worker.rs`.
+  `windows 0.101` — see `ComApartment::mta()` in
+  `audio_core/src/utils.rs`（定义处；`router/worker.rs` 只是调用方）。
 - **`ureq 3` API**:
   - `Agent::config_builder()` not `AgentBuilder::new()`.
   - `.header()` not `.set()`.
@@ -55,9 +55,9 @@
   no `Result` — every `.lock().unwrap()` in old code became
   `.lock()`. Search-replace was already run; do not reintroduce
   `.lock().unwrap()` on `parking_lot::Mutex`.
-- **`windows-reactor` `Element::from(...)` is required** in some
-  builder contexts — clippy's `useless_conversion` lint is suppressed
-  locally; do not strip the `#[allow]` without testing the UI.
+- **`windows-reactor` builder 接受 `.into()` 转换后的值**（0.101：builder 方法收
+  `View`/`Element`，例如 `TextBlock` 可直接 `.into()` 进 `Vec<View>`）。clippy 的
+  `useless_conversion` / `too_many_arguments` 在 reactor 组件上是预期内的——局部 `#[allow]`，不要 crate 级禁用。
 
 ## 三、WinUI 3 / reactor
 
@@ -71,38 +71,38 @@
   repaint; its `AsyncSetState::call` marshals onto the UI thread. It is a
   no-op when the written value is unchanged, so always write a fresh
   counter value.
-- **`windows-reactor` reconciles unkeyed children by position.** A
-  `StackPanel` whose children have no `with_key()` is diffed index by index,
-  so inserting or removing a child in the *middle* shifts every later sibling
-  onto the wrong control — the UI then shows duplicated / missing sections.
-  Any list whose children come and go (conditional error bars, device rows,
-  empty-state hints) must give every child a stable `with_key()`. `Element::Empty`
-  and `Element::Group` are dropped / spliced before diffing, so they are not
-  a substitute for a key.
+- **`windows-reactor` 按位置 diff 无 key 的子节点。** 兄弟节点没有稳定 key 时
+  按索引逐个复用控件，在*中间*插删一个节点会让后面所有兄弟错位——UI 出现
+  重复 / 缺失的区块。任何子节点会来会去的列表（条件错误条、设备行、空态
+  提示）都必须给每个节点一个稳定 key。0.101 的写法：`keyed(key, view)` 包成
+  `KeyedView` 收进 `Vec<KeyedView>` 再作为 `children(...)` 传入（见
+  `views.rs` 的设备行与首页 / 设置页 `page` 列表）。旧文档里的 `with_key()`
+  API 在 0.101 已不存在；`Element::Empty` / `Element::Group` 的说法也
+  未在当前代码出现，别再引用。
 - **The sidebar uses the framework `NavigationView` (0.3.12 behaviour).**
   Its built-in `PaneToggleButton` sits at the top of the pane, above 主页, and
   the framework manages `IsPaneOpen` and the glyph — do not hide it
   (`.pane_toggle_button_visible(false)`) and do not move a replacement button
   into `pane_footer`, or the hamburger ends up at the bottom of the pane.
-  The expand state is read back through `NavigationView::on_pane_open_changed`
+  The expand state is read back through `NavigationView::on_is_pane_open_changed`
   (windows-reactor PR #4782) and stored in `general.nav_pane_expanded`.
-- **WinUI overrides `IsPaneOpen` when the NavigationView template loads.** A
-  value set at mount is discarded: the framework forces its own default
-  (expanded) and raises `NavigationPaneOpenChanged`. Hence the pane state is
-  modelled twice — *desired* (`nav_expanded`, mirrors the config) and
-  *declared* (`pane_declared`, handed to the framework) — and the framework's
-  startup event must never be written to the config. reactor's diff only
-  calls the setter when the declared value changes, so restoring a collapsed
-  pane needs the declared value to yield once (to the native value) before the
-  effect pulls it back to the desired value.
-- **The reactor dependency is pinned to a git revision, not to crates.io.**
-  `windows-reactor 0.100.0` on crates.io is a different snapshot
-  (`src/core/...` layout) and does **not** contain `on_pane_open_changed`;
-  only the pinned git revision `a48e42e` (PR #4782) carries it. Do not switch
-  to the published crate without re-checking that API.
-- **The reactor icon API changed in PR #4782.** `Icon::bitmap(uri)` is gone;
-  use `Icon::image(uri)` for a full-colour SVG/ImageIcon and
-  `Icon::bitmap_icon(uri, show_as_monochrome)` for a WinUI BitmapIcon.
+- **reactor 0.101 不再在 NavigationView 模板加载时强制 `IsPaneOpen`。** 0.100 会：
+  mount 时设的值被框架改回默认（展开）并抛 `NavigationPaneOpenChanged`；旧版为此
+  维护「期望值 / 声明值」两套状态（`nav_expanded` 镜像 config、`pane_declared`
+  交给框架），恢复折叠态要靠「声明值先让位到原生值、再收敛回期望值」。0.101
+  起框架回调什么就采纳什么：`NavPaneOpenChanged` 直接写回 `nav_expanded` 与
+  config（`app.rs` 的 `RootMessage::NavPaneOpenChanged` 分支），不再需要双状态
+  与让位 workaround。**升级 reactor 版本时注意这条行为变了**，别把旧的
+  「让位再收敛」逻辑带回来——0.101 下它会把用户的操作误判成框架事件。
+  （`views.rs` 用 `.is_pane_open(root.nav_expanded)` + `.on_is_pane_open_changed(...)`。）
+- **reactor 依赖走 crates.io（`windows-reactor = "0.101.0"`），不再是 git rev。**
+  上游 git rev 已迁 crates.io（0.101.0 即含 PR #4782 之后的 API）。旧版
+  0.100.0 是另一快照（`src/core/...` 布局），**没有** `on_is_pane_open_changed`；
+  升级 reactor 时注意 API 已改名（`on_pane_open_changed` →
+  `on_is_pane_open_changed`），先核对调用点再改。
+- **reactor 0.101 的图标 API：** `Icon::bitmap(uri)` 已移除；
+  图片图标用 `Icon::image_uri(uri)`（`views.rs` 的 GitHub 图标），
+  字形图标用 `Icon::symbol(Symbol::...)`；不要再按旧文档写 `Icon::image` / `Icon::bitmap_icon`。
 - **An SVG `ImageIcon` fills the space it is given.** Inside a `Button` that
   has no explicit size, the icon stretches and the button grows to the whole
   row/column. Icon buttons therefore carry an explicit `.height(...)` and
@@ -214,7 +214,43 @@
   renders a captured combination (`Ctrl+Alt+M`) and `is_modifier_key` rejects
   modifier-only input.
 
-## 五、音频
+## 五、配置与路由状态
+
+- **路由配置只有一个构造点。** 从 `Config` 造出 `RouterConfig` 的地方只有
+  `app_core::router_config::build_router_config` 一个函数；控制器的本地预校验
+  （`AppController::preview_router_config`）与服务线程真正启动路由
+  （`Runtime::build_router_config`）都调它。
+  **为什么**：这两处曾经各写一份，语义会独立漂移——控制器按「在线设备 ∩ 已勾选」
+  统计目标，服务线程却只按「已勾选」构造，于是设备被拔出后仍拿着失效的
+  device_id 去启动路由，**一个失效设备会让整个路由起不来**。
+  **踩坑现场**：统一后的语义是「已勾选 ∧ 当前在线 ∧ 不是源设备」；在线过滤只影响
+  本次路由，**不得因此改写配置里的 `enabled`**（用户拔线再插回来应当自动恢复）。
+  另外别再在别处新增 `RouterConfig { ... }` 字面量——全仓只允许一处构造。
+- **配置写入是原子的：候选 → 校验 → 落盘 → 提交内存。**
+  `ConfigManager::update()` 必须在写锁内克隆候选、对候选执行闭包、对候选
+  `validate()`、把候选落盘，全部成功后才把候选提交回内存。
+  **为什么**：先改内存再落盘的话，写盘失败时 `update` 返回 `Err` 但内存已经变了，
+  磁盘还是旧值；调用方只记一条日志就继续用新内存状态，下次任意一次成功保存会把
+  这批「失败」的变更一起落盘。
+  **踩坑现场**：落盘若发生在写锁**之外**，两个并发 update 还可能交错成
+  「A 落盘、B 落盘、B 提交内存、A 提交内存」，内存与磁盘分叉。这个窗口实测很窄
+  （320 次并发更新也复现不出），但持锁写法从构造上杜绝了它。
+- **临时文件名必须唯一。** 写盘用同目录下 `settings.<pid>.<计数>.tmp` 之类的
+  唯一名，失败时清理临时文件。
+  **为什么**：固定名 `settings.toml.tmp` 会让两个写方互相截断，A 随后 rename 出
+  半截 TOML。**踩坑现场**：拼名时别对带扩展名的中间结果再调 `with_extension`——
+  它会把计数段当扩展名吃掉，所有写方又撞回同一个固定名（实测复现：B 截断 A 的
+  文件 → B rename 报 os error 2）。
+- **配置 schema 变更必须保持旧 `settings.toml` 能加载。** 新字段加
+  `#[serde(default)]`；`Config` / `General` 用容器级 `#[serde(default)]`，缺字段
+  才会回落到默认值而不是让 `toml::from_str` 直接失败、应用起不来。
+  `General` 的 `Default` 要手写：`nav_pane_expanded` / `close_to_tray` /
+  `auto_update_check` 语义默认是 `true`，而 `bool` 的 `Default` 是 `false`。
+  `channel_mode` 这类自由字符串改成强类型枚举时，要自己写 serde：
+  **旧别名要继续接受**、**未知值回落默认值并记 warn**（用户手改的配置不该让
+  应用起不来，但也不能静默吞掉）。
+
+## 六、音频
 
 - **WASAPI 的 `hnsBufferDuration` 单位是 100ns，不是毫秒。** 1 秒 =
   10,000_000。采集端和渲染端都写 `500_000`（= 50ms）。写成
@@ -229,7 +265,7 @@
   直通路径。比对逻辑在 `audio_core::com_service::router::formats_equivalent`；
   直通被设备拒绝时会自动回退到带转换的写法（invalidated 不回退）。
 
-## 六、脚本与 CI
+## 七、脚本与 CI
 
 - **PowerShell 里 `$env:VAR` 后面紧跟 `:` 会被吞进变量名。**
   双引号中的 `"$env:RELEASE_TAG:refs/tags/..."` 被解析成变量
@@ -254,3 +290,33 @@
   - 确需入库的大资源登记在 `scripts/large-files-allowlist.txt`（每行一个
     路径），登记前先想清楚能不能压缩 / 外链 / 改成构建期生成。
   - 阈值目前 1MB；仓库现存最大文件是 `assets/icon.png`（约 127KB）。
+
+## 八、卸载与用户数据
+
+- **卸载「删除所有用户数据」必须覆盖软件运行时的全部写入落点。** 软件产生的数据
+  一共五处，漏一处就是「删不干净」：
+  1. `%LOCALAPPDATA%\AudioRouter` —— settings.toml、logs、cache（`app_core/src/paths.rs`
+     的 `app_config_dir()` 优先 LOCALAPPDATA、退回 APPDATA）；
+  2. `%APPDATA%\AudioRouter` —— 回退路径，目录不存在时 `DelTree` 是无害 no-op；
+  3. `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 值 `AudioRouter` —— 开机自启，
+     应用运行时自建，Inno Setup 不会自动清（`app_core/src/autostart.rs`）；
+  4. `HKCU\SOFTWARE\AudioRouter` 键 —— 窗口位置记忆（`app_core/src/window_placement.rs`
+     的 `SUB_KEY`，值 `WindowPlacement`）；
+  5. `%TEMP%\AudioRouter-Updates` —— 更新下载的安装包残留（`audiorouter/src/update.rs`
+     的 `updates_tmp_dir()`，应用启动时也会自清）。
+  **新增任何数据落点时（新文件、新注册表值），必须同步更新
+  `installer/AudioRouter.iss` `[Code]` 段的删除清单与 AGENTS.md 速查**，
+  否则卸载选项名不副实。
+- **复选框默认不勾选。** 静默卸载（`/VERYSILENT`，自动更新场景）不显示这一页，
+  默认保留可避免静默流程误删用户数据。
+- **删除在 `usPostUninstall` 阶段执行**，不是 `usUninstall`：前者等 `[UninstallRun]`
+  （taskkill 结束进程）与文件删除全部完成后才触发，此时删数据目录不会被占用文件阻塞。
+- **Pascal Script 没有裸的 `RegDeleteKey`。** ISCmplr.dll 只提供
+  `RegDeleteKeyIncludingSubkeys` / `RegDeleteKeyIfEmpty` / `RegDeleteValue` /
+  `RegKeyExists`；删整个键用 `RegDeleteKeyIncludingSubkeys`（键不存在返回 False，无害）。
+  写脚本时先用编译器试一遍，别凭 Inno Setup 文档记忆函数名。
+- **caption 写成中英双语。** `[Code]` 段中英文向导共用、无法按语言切换，
+  双语 caption 是当前折中；纯中文 caption 在英文系统上会变成乱码风险，
+  纯英文在中文系统上同样别扭。
+- 不涉及 HKLM 写入；`update.rs` 只**读取**系统 Internet Settings（代理），
+  那是系统配置不是本软件数据，卸载不碰。

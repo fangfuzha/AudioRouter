@@ -47,6 +47,5 @@ SDK（`Microsoft.ui.xaml.dll` 14 MB + `Microsoft.UI.Xaml.Controls.dll`
 
 ## 多声道
 
-多声道路由（5.1 → stereo downmix）**不在范围内**——`audio_core/src/utils.rs`
-里的 `decode_channel_mask` 只做解析，不做 downmix。详见
-[roadmap.md](roadmap.md)。
+多声道路由（5.1 → stereo downmix）**不在范围内**——当前实现只按设备的原生混音
+格式透传，不做任何下混。详见 [roadmap.md](roadmap.md)。

@@ -10,35 +10,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use app_core::bus::ServerMessage;
-use app_core::controller::{AppController, StatusLevel};
+use app_core::controller::AppController;
 use parking_lot::Mutex;
-use windows_reactor::AsyncSetState;
 
 /// 跨线程的重绘请求句柄。
 ///
-/// windows-reactor 的 `AsyncSetState` 写入相同值时会跳过更新，所以每次
-/// 请求都写入一个新的计数值，保证重绘一定被触发。
+/// windows-reactor 0.101 是消息驱动的声明式模型：组件状态只在
+/// `update()` 收到消息后才会改变，进而触发一次重新渲染。
+/// 后台线程（服务线程、更新检查线程）想刷新界面，就得往组件的消息队列里
+/// 投递一条消息 —— 这就是本类型的作用。
+///
+/// 句柄本身不认识组件的消息类型：组件在 `view()` 里注册一个回调
+/// （`attach`），回调负责把「需要刷新」翻译成组件自己的消息；
+/// 之后任何线程调用 `request()` 即可触发一次重绘。
+/// 「投递刷新消息」的回调类型：UI 线程注册，任意线程调用。
+type RenderRequester = Arc<dyn Fn(u64) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct RenderSignal {
     counter: Arc<AtomicU64>,
-    setter: Arc<Mutex<Option<AsyncSetState<u64>>>>,
+    requester: Arc<Mutex<Option<RenderRequester>>>,
 }
 
 impl RenderSignal {
-    /// 绑定 UI 线程创建的状态槽（每次渲染都会重新绑定同一个槽）。
-    pub fn attach(&self, setter: AsyncSetState<u64>) {
-        *self.setter.lock() = Some(setter);
+    /// 注册「投递刷新消息」的回调（UI 线程上创建）。
+    ///
+    /// 回调在 UI 线程之外也可能被调用，因此它必须能跨线程发送消息；
+    /// 消息本身在组件线程上构造，所以消息类型不必是 `Send`。
+    pub fn attach(&self, requester: impl Fn(u64) + Send + Sync + 'static) {
+        *self.requester.lock() = Some(Arc::new(requester));
     }
 
     /// 请求一次 UI 重绘（可从任意线程调用）。
     pub fn request(&self) {
-        let setter = self.setter.lock().clone();
-        let Some(setter) = setter else {
+        let requester = self.requester.lock().clone();
+        let Some(requester) = requester else {
             // UI 还没挂载，等下一次状态推送或者首帧渲染即可。
             return;
         };
         let next = self.counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        setter.call(next);
+        requester(next);
     }
 }
 
@@ -55,13 +66,6 @@ pub fn make_service_callback(
             {
                 let mut c = controller.lock();
                 c.apply_service_state(*snapshot);
-            }
-            render.request();
-        }
-        ServerMessage::Error { message } => {
-            {
-                let mut c = controller.lock();
-                c.set_status(StatusLevel::Error, message);
             }
             render.request();
         }

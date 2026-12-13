@@ -133,9 +133,27 @@ function Get-RuntimeManifest {
     return @{ All = $all; Required = $required }
 }
 
-# 找一个已经下载好的 nupkg。
-# 上游 windows-reactor-setup 把 nupkg 放在 %LOCALAPPDATA%\windows-reactor-setup\temp，
-# 文件名规则一致，直接复用即可，不必重复下载 159MB。
+# 找一个已经准备好的 x64 MSIX。
+#
+# windows-reactor-setup 0.101 会把 nupkg 下载并解包到
+# %LOCALAPPDATA%\windows-reactor-setup\temp\v1\<包名>-<版本>\，
+# 里面就有 MSIX\win10-x64\Microsoft.WindowsAppRuntime.2.msix ——
+# 直接用它，不必重复下载 160MB 的 nupkg。
+# 旧版 setup crate（缓存层级 temp\、且不保留 nupkg）以及本脚本自己的
+# 缓存目录也一并找，找不到再走下载。
+function Find-CachedMsix {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "windows-reactor-setup\temp\v1\$RuntimePkgName-$RuntimeVersion\MSIX\win10-x64\Microsoft.WindowsAppRuntime.2.msix"),
+        (Join-Path $env:LOCALAPPDATA "windows-reactor-setup\temp\$RuntimePkgName-$RuntimeVersion\MSIX\win10-x64\Microsoft.WindowsAppRuntime.2.msix"),
+        (Join-Path $RuntimeCacheDir "$RuntimePkgName-$RuntimeVersion\Microsoft.WindowsAppRuntime.2.msix")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { return $c }
+    }
+    return $null
+}
+
+# 找一个已经下载好的 nupkg（没有现成 MSIX 时的退路）。
 function Find-CachedNupkg {
     $name = "$RuntimePkgName.$RuntimeVersion.nupkg"
     $candidates = @(
@@ -249,26 +267,33 @@ function Install-SelfContainedRuntime {
         Write-Host "      若要换版本，请先升级 windows-rs pin（绑定与 manifest 一起重新生成），再改 installer\runtime-version.txt。" -ForegroundColor Yellow
     }
 
-    $nupkg = Find-CachedNupkg
-    if ($nupkg) {
-        Write-Host "  复用本地缓存: $nupkg" -ForegroundColor Green
+    # 优先用已经准备好的 MSIX（上游 setup crate 的缓存里就有），
+    # 没有才下载 nupkg 再从里面取 MSIX。
+    $msix = Find-CachedMsix
+    if ($msix) {
+        Write-Host "  复用本地缓存的 MSIX: $msix" -ForegroundColor Green
     } else {
-        if ($OfflineRuntime) {
-            Write-Host "Error: 本地没有 WindowsAppRuntime $RuntimeVersion 的 nupkg，且指定了 -OfflineRuntime" -ForegroundColor Red
-            exit 1
+        $nupkg = Find-CachedNupkg
+        if ($nupkg) {
+            Write-Host "  复用本地缓存: $nupkg" -ForegroundColor Green
+        } else {
+            if ($OfflineRuntime) {
+                Write-Host "Error: 本地没有 WindowsAppRuntime $RuntimeVersion 的运行时，且指定了 -OfflineRuntime" -ForegroundColor Red
+                exit 1
+            }
+            $nupkg = Save-Nupkg
+            if (-not $nupkg) {
+                Write-Host "Error: 下载 WindowsAppRuntime $RuntimeVersion 失败" -ForegroundColor Red
+                exit 1
+            }
         }
-        $nupkg = Save-Nupkg
-        if (-not $nupkg) {
-            Write-Host "Error: 下载 WindowsAppRuntime $RuntimeVersion 失败" -ForegroundColor Red
-            exit 1
-        }
-    }
 
-    $work = Join-Path $RuntimeCacheDir "$RuntimePkgName-$RuntimeVersion"
-    $msix = Get-MsixFromNupkg -NupkgPath $nupkg -WorkDir $work
-    if (-not $msix -or -not (Test-Path $msix)) {
-        Write-Host "Error: nupkg 里找不到 x64 的 Microsoft.WindowsAppRuntime.2.msix" -ForegroundColor Red
-        exit 1
+        $work = Join-Path $RuntimeCacheDir "$RuntimePkgName-$RuntimeVersion"
+        $msix = Get-MsixFromNupkg -NupkgPath $nupkg -WorkDir $work
+        if (-not $msix -or -not (Test-Path $msix)) {
+            Write-Host "Error: nupkg 里找不到 x64 的 Microsoft.WindowsAppRuntime.2.msix" -ForegroundColor Red
+            exit 1
+        }
     }
     Write-Host "  MSIX: $msix"
 
@@ -353,38 +378,20 @@ function Get-ReactorSetupDir {
     return $null
 }
 
-# 框架依赖模式：只放 bootstrapper 和应用自己的 resources.pri，
-# 运行时由系统上已安装的 WindowsAppRuntime 包提供。
-# bootstrapper 从上游 crate 源码里取，不依赖 build script 的副作用
-# （sccache 命中时 build script 根本不跑，副作用会丢）。
+# 框架依赖模式：只发布 exe，运行时由系统上已安装的 WindowsAppRuntime 包提供。
+#
+# windows-reactor 0.101 起不再有 bootstrapper：框架依赖的挂载由 reactor 在
+# 运行时自己做（TryCreatePackageDependency，失败时它自己弹提示让用户去下载），
+# 上游 reactor-setup 也不再随包发 bootstrap/resources.pri。
+# 所以这里没有任何运行时文件要准备 —— 只做一次存在性校验。
 function Install-FrameworkDependentRuntime {
     param([string]$DestDir)
-    $setupDir = Get-ReactorSetupDir
-    if (-not $setupDir) {
-        Write-Host "Error: 找不到 windows-reactor-setup crate 源码，无法取得 bootstrapper" -ForegroundColor Red
+    $exe = Join-Path $DestDir "AudioRouter.exe"
+    if (-not (Test-Path $exe)) {
+        Write-Host "Error: 框架依赖模式缺少 AudioRouter.exe" -ForegroundColor Red
         exit 1
     }
-    Write-Host "  reactor-setup: $setupDir"
-
-    $bootstrap = Join-Path $setupDir "bootstrap\x64\Microsoft.WindowsAppRuntime.Bootstrap.dll"
-    if (-not (Test-Path $bootstrap)) {
-        Write-Host "Error: 找不到 bootstrapper: $bootstrap" -ForegroundColor Red
-        exit 1
-    }
-    Copy-Item $bootstrap -Destination (Join-Path $DestDir "Microsoft.WindowsAppRuntime.Bootstrap.dll") -Force
-
-    $resPri = Join-Path $setupDir "assets\resources.pri"
-    if (Test-Path $resPri) {
-        Copy-Item $resPri -Destination (Join-Path $DestDir "resources.pri") -Force
-    }
-
-    foreach ($required in @("Microsoft.WindowsAppRuntime.Bootstrap.dll", "resources.pri")) {
-        if (-not (Test-Path (Join-Path $DestDir $required))) {
-            Write-Host "Error: 框架依赖模式缺少 $required" -ForegroundColor Red
-            exit 1
-        }
-    }
-    Write-Host "  bootstrapper 就位" -ForegroundColor Green
+    Write-Host "  框架依赖模式：只发布 exe（运行时由系统上的 WindowsAppRuntime 包提供）" -ForegroundColor Green
 }
 
 # 探测已构建 exe 的部署模式。

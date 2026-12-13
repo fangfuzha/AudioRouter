@@ -5,6 +5,7 @@ pub mod controller;
 pub mod hotkey;
 pub mod i18n;
 pub mod paths;
+pub mod router_config;
 
 #[cfg(target_os = "windows")]
 pub mod autostart;

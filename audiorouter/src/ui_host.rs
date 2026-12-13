@@ -19,12 +19,16 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use windows_reactor::{App, Backdrop, InnerConstraints};
+use windows_reactor::{App, WindowPolicy};
 
 use app_core::bus::{Command, Request};
 use app_core::controller::AppController;
 
 use crate::events::RenderSignal;
+use crate::views::{
+    WINDOW_CLIENT_HEIGHT, WINDOW_CLIENT_WIDTH, WINDOW_MIN_CLIENT_HEIGHT, WINDOW_MIN_CLIENT_WIDTH,
+};
+use crate::window_utils::APP_WINDOW_TITLE;
 
 /// UI 线程宿主。托盘线程通过全局 `UI_HOST` 拿到它。
 pub struct UiHost {
@@ -68,6 +72,13 @@ impl UiHost {
             .spawn(move || {
                 if let Err(e) = run_ui(controller, render, cmd_tx) {
                     log::error!("UI 线程退出: {e}");
+                    // 框架依赖模式：WindowsAppRuntime 引导失败（系统没装对应
+                    // 版本的运行时包）时给出明确提示，reactor 本身已经弹过
+                    // 官方快速安装界面，这里补一条错误说明。
+                    #[cfg(feature = "framework-dependent")]
+                    crate::show_fatal_error(&format!(
+                        "无法启动 Windows App Runtime。\n\n{e}\n\n请安装 Windows App Runtime 后重试。"
+                    ));
                 }
             });
 
@@ -109,12 +120,16 @@ fn run_ui(
         c.init();
     }
 
-    let app = build_app(&controller)?;
-    let result = app.run({
-        let controller = Arc::clone(&controller);
-        let render = render.clone();
-        move || crate::app::RootComponent::new(Arc::clone(&controller), render.clone())
-    });
+    let policy = build_window_policy(&controller);
+    let controller = Arc::clone(&controller);
+    let render = render.clone();
+    let result = App::run_component_with_policy::<crate::app::RootComponent>(
+        crate::app::RootInput {
+            controller: Arc::clone(&controller),
+            render: render.clone(),
+        },
+        policy,
+    );
 
     // 窗口被真正销毁（框架退出）时，整个应用一起收摊。
     // 「关闭到托盘」开启时窗口只是被隐藏，`App::run()` 不会返回，
@@ -123,39 +138,14 @@ fn run_ui(
     Ok(result?)
 }
 
-/// 按配置创建 WinUI 应用对象。
-fn build_app(controller: &Arc<Mutex<AppController>>) -> Result<App> {
-    // 从配置读取初始 backdrop，在窗口创建时直接应用。
-    // 必须通过 App::backdrop 在窗口创建阶段设置，而非在组件 use_effect 中
-    // 事后调用 set_backdrop——后者依赖的 ROOT_WINDOW 在 UI 首次挂载后才设置，
-    // use_effect 执行时机可能早于该设置，导致 backdrop 被静默丢弃。
-    let initial_backdrop = {
-        let c = controller.lock();
-        c.backdrop()
-    };
-    let reactor_backdrop = match initial_backdrop {
-        config::config::Backdrop::Mica => Backdrop::Mica,
-        config::config::Backdrop::MicaAlt => Backdrop::MicaAlt,
-        config::config::Backdrop::Acrylic => Backdrop::Acrylic,
-    };
-
-    let icon_path = crate::resolve_asset_path("assets/icon.ico");
-
-    let mut app = App::new()
-        .title("AudioRouter")
-        .inner_size(980.0, 720.0)
-        .inner_constraints(InnerConstraints {
-            min_width: Some(640.0),
-            min_height: Some(480.0),
-            ..Default::default()
-        })
-        .backdrop(reactor_backdrop);
-
-    if icon_path.is_file() {
-        app = app.icon(icon_path.to_string_lossy().to_string());
-    } else {
-        log::warn!("Window icon not found: {}", icon_path.display());
-    }
-
-    Ok(app)
+/// 窗口启动策略：标题与初始尺寸。
+///
+/// 0.101 里窗口外观（尺寸约束、图标、backdrop、主题）由组件在
+/// `view()` 里通过 `WindowVisuals` 声明；这里只给出启动期就要定的
+/// 标题与客户区尺寸。
+fn build_window_policy(_controller: &Arc<Mutex<AppController>>) -> WindowPolicy {
+    WindowPolicy::new()
+        .title(APP_WINDOW_TITLE)
+        .client_size(WINDOW_CLIENT_WIDTH, WINDOW_CLIENT_HEIGHT)
+        .minimum_client_size(WINDOW_MIN_CLIENT_WIDTH, WINDOW_MIN_CLIENT_HEIGHT)
 }

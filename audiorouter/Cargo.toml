@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.95"
 
@@ -8,7 +8,7 @@ rust-version = "1.95"
 default = []
 # 框架依赖部署：WinUI 不再把 WindowsAppRuntime 运行时随包发布，
 # 改为引用系统上已安装的 WindowsAppRuntime 包；没装时启动会弹官方
-# 快速安装界面（由 windows_reactor::bootstrap() 触发）。
+# 快速安装界面（由 windows-reactor 在运行时自行挂载框架包时触发）。
 # 打包时用 scripts\build-installer.ps1 -DeploymentMode framework-dependent。
 framework-dependent = []
 
@@ -16,6 +16,9 @@ framework-dependent = []
 [[bin]]
 name = "AudioRouter"
 path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3.3"
 
 [dependencies]
 app_core = { path = "../app_core" }
@@ -32,19 +35,30 @@ ureq = { version = "3", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 semver = { version = "1", features = ["serde"] }
-windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "a48e42ebe507985f2f474c4007fe8db2141371a4" }
-windows-core = { version = "0.62.2", features = ["std"] }
+windows-reactor = { version = "0.101.0" }
+windows-core = { version = "0.101.0", features = ["std"] }
 log = "0.4"
 env_logger = "0.11"
+# 本地时区时间戳：time 的 local-offset 特性在 Windows 下调用系统时区 API
+# （夏令时由系统处理），env_logger 自带的 humantime 时间戳固定是 UTC。
+time = { version = "0.3", features = ["local-offset"] }
 anyhow = "1"
-dark-light = "3"
-windows-sys = { version = "0.61", features = [
+windows = { version = "0.101", features = [
+    "Win32_Graphics_DirectWrite",
+    "UI_ViewManagement",
+] }
+# window_utils（WndProc 子类化）与 desktop.rs（托盘/热键消息循环）仍在用
+# windows-sys 的裸句柄；update.rs 的注册表段已迁到 windows crate 类型化绑定。
+# Win32_Graphics_Gdi / Win32_Security 是 windows-sys 自身的 gating 要求
+# （WNDCLASSW 与 CreateMutexW 分别挂在这两个 feature 下），不是本 crate 直接引用。
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
 ] }
 parking_lot = "0.13"
@@ -52,7 +66,7 @@ tray-icon = { version = "0.26", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
-windows-reactor-setup = { git = "https://github.com/microsoft/windows-rs", rev = "a48e42ebe507985f2f474c4007fe8db2141371a4" }
+windows-reactor-setup = { version = "0.101.0" }
 # 把 assets/icon.ico 嵌入到 exe 资源段，使 exe 在任务栏/开始菜单/资源管理器
 # 中显示项目图标（不依赖外部文件）。
 winres = "0.1"

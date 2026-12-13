@@ -54,8 +54,10 @@ static PENDING_HOTKEY: Mutex<Option<String>> = Mutex::new(None);
 /// thread_local 里，由窗口过程所在的线程访问。
 struct TrayState {
     status_item: MenuItem,
+    show_item: MenuItem,
     start_item: MenuItem,
     stop_item: MenuItem,
+    quit_item: MenuItem,
     tray_icon: TrayIcon,
     running: bool,
     output_count: usize,
@@ -130,8 +132,10 @@ fn init_tray(i18n: &I18n) -> Result<TrayMenuIds> {
     TRAY_STATE.with(|s| {
         *s.borrow_mut() = Some(TrayState {
             status_item,
+            show_item,
             start_item,
             stop_item,
+            quit_item,
             tray_icon,
             running: false,
             output_count: 0,
@@ -149,6 +153,11 @@ fn apply_tray_state(i18n: &I18n, running: bool, output_count: usize) {
             state.output_count = output_count;
             state.start_item.set_enabled(!running);
             state.stop_item.set_enabled(running);
+            // 固定条目文案也跟随语言切换实时更新（此前只在启动时创建）。
+            state.show_item.set_text(i18n.t("TrayShowHide"));
+            state.start_item.set_text(i18n.t("TrayStart"));
+            state.stop_item.set_text(i18n.t("TrayStop"));
+            state.quit_item.set_text(i18n.t("TrayQuit"));
             let status = status_text(i18n, state.running, state.output_count);
             state.status_item.set_text(&status);
             let _ = state.tray_icon.set_tooltip(Some(&tooltip_text(

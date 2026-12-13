@@ -57,6 +57,9 @@ pub struct RouterInitialized {
     /// 采集到的 PCM 每个包都要转成 f32 再交给回调。热路径上每次新建
     /// `Vec` 会让分配器不停申请/释放十几 KB 的块，长时间运行容易把堆
     /// 碎片化、抬高工作集。这里保留一块缓冲反复使用。
+    ///
+    /// 注意：只有 `start_with_callback` 路径会触碰这块缓冲；无回调路径
+    /// （`Router::start` 走的零转换分支）完全不分配、不写入这里。
     pub scratch: Vec<f32>,
 }
 
@@ -422,10 +425,12 @@ fn should_skip_write(render_client: &RouterRenderClient) -> Result<bool> {
 pub fn process_next_packet<F>(
     state: &mut RouterInitialized,
     mix_format: &MixFormat,
-    cb: &F,
+    cb: Option<&F>,
 ) -> Result<bool>
 where
-    F: Fn(&[f32], u32, u16) + Send + Sync + 'static,
+    // ?Sized：允许 F 为 trait 对象（worker 传的是 &dyn Fn），
+    // Option<&F> 本身不要求 F 有已知大小。
+    F: Fn(&[f32], u32, u16) + Send + Sync + 'static + ?Sized,
 {
     let capture = &state.capture_service;
     let renders = &state.render_services;
@@ -486,57 +491,56 @@ where
             let channels_count = (*pwf).nChannels as usize;
             let sample_rate = (*pwf).nSamplesPerSec;
 
-            // 复用缓冲区：清空后按需扩容。热路径上每次新建 Vec 会让
-            // 分配器不停申请/释放十几 KB 的块，长跑会把堆碎片化。
-            let out_f32 = &mut state.scratch;
-            out_f32.clear();
-            out_f32.reserve(frames as usize * channels_count);
-
+            // 格式探测与告警放在回调分支之外：无论有没有回调，「格式不支持」
+            // 都必须能被观测到，否则无回调路径会把这类问题静默吞掉。
             let w_format = (*pwf).wFormatTag;
             let sample_format = detect_sample_format(pwf);
-            let mut handled = false;
-
             let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
-
-            if silent {
-                out_f32.resize(frames as usize * channels_count, 0.0);
-                handled = true;
-            } else if sample_format == SampleFormat::F32 {
-                let samples = bytes / 4;
-                let f32_slice: &[f32] =
-                    std::slice::from_raw_parts(slice.as_ptr() as *const f32, samples);
-                out_f32.extend_from_slice(f32_slice);
-                handled = true;
-            } else if sample_format == SampleFormat::I16 {
-                let samples = bytes / 2;
-                for i in 0..samples {
-                    let b1 = slice[i * 2];
-                    let b2 = slice[i * 2 + 1];
-                    let val = i16::from_le_bytes([b1, b2]);
-                    out_f32.push(val as f32 / 32768.0_f32);
-                }
-                handled = true;
-            } else if sample_format == SampleFormat::I32 {
-                let samples = bytes / 4;
-                for i in 0..samples {
-                    let b1 = slice[i * 4];
-                    let b2 = slice[i * 4 + 1];
-                    let b3 = slice[i * 4 + 2];
-                    let b4 = slice[i * 4 + 3];
-                    let val = i32::from_le_bytes([b1, b2, b3, b4]);
-                    out_f32.push(val as f32 / 2147483648.0_f32);
-                }
-                handled = true;
-            }
-
-            if !handled {
+            if !silent && sample_format == SampleFormat::Unsupported {
                 log::warn!("Unsupported audio format tag: {w_format}");
             }
 
-            let channels = channels_count as u16;
+            // 生产路径（Router::start）不带回调：渲染走的是 copy_with_channel_mode
+            // 的原始字节直拷，f32 转换纯属每包十几 KB 的无谓开销，整段跳过。
+            if let Some(cb) = cb {
+                // 复用缓冲区：清空后按需扩容。热路径上每次新建 Vec 会让
+                // 分配器不停申请/释放十几 KB 的块，长跑会把堆碎片化。
+                let out_f32 = &mut state.scratch;
+                out_f32.clear();
+                out_f32.reserve(frames as usize * channels_count);
 
-            if !out_f32.is_empty() {
-                cb(out_f32.as_slice(), sample_rate, channels);
+                if silent {
+                    out_f32.resize(frames as usize * channels_count, 0.0);
+                } else if sample_format == SampleFormat::F32 {
+                    let samples = bytes / 4;
+                    let f32_slice: &[f32] =
+                        std::slice::from_raw_parts(slice.as_ptr() as *const f32, samples);
+                    out_f32.extend_from_slice(f32_slice);
+                } else if sample_format == SampleFormat::I16 {
+                    let samples = bytes / 2;
+                    for i in 0..samples {
+                        let b1 = slice[i * 2];
+                        let b2 = slice[i * 2 + 1];
+                        let val = i16::from_le_bytes([b1, b2]);
+                        out_f32.push(val as f32 / 32768.0_f32);
+                    }
+                } else if sample_format == SampleFormat::I32 {
+                    let samples = bytes / 4;
+                    for i in 0..samples {
+                        let b1 = slice[i * 4];
+                        let b2 = slice[i * 4 + 1];
+                        let b3 = slice[i * 4 + 2];
+                        let b4 = slice[i * 4 + 3];
+                        let val = i32::from_le_bytes([b1, b2, b3, b4]);
+                        out_f32.push(val as f32 / 2147483648.0_f32);
+                    }
+                }
+
+                let channels = channels_count as u16;
+
+                if !out_f32.is_empty() {
+                    cb(out_f32.as_slice(), sample_rate, channels);
+                }
             }
 
             for render in renders.iter() {

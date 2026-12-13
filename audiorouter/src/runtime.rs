@@ -16,9 +16,10 @@ use app_core::bus::{
     Command, Request, RouterEvent, ServerMessage, StatePublisher, StateSnapshot, TrayCommand,
 };
 use app_core::i18n::I18n;
+use app_core::router_config::{self, RouterConfigError};
 use audio_core::com_service::device::{get_all_output_devices, DeviceInfo};
 use audio_core::device_watcher::DeviceWatcher;
-use audio_core::router::{ChannelMode, Router, RouterConfig, RouterTarget, WorkerEvent};
+use audio_core::router::{Router, RouterConfig, WorkerEvent};
 use config::ConfigManager;
 
 use crate::desktop;
@@ -32,6 +33,11 @@ pub struct Runtime {
     running: bool,
     output_count: usize,
     devices: Vec<DeviceInfo>,
+    /// 上一次枚举输出设备是否失败。
+    ///
+    /// 用来把「枚举失败」和「确实没有可用输出设备」区分开：
+    /// 两者的用户可见提示完全不同。
+    device_enum_failed: bool,
     last_event: Option<RouterEvent>,
     /// 路由事件序号，每次事件递增。
     event_seq: u64,
@@ -62,6 +68,7 @@ impl Runtime {
             running: false,
             output_count: 0,
             devices: Vec::new(),
+            device_enum_failed: false,
             last_event: None,
             event_seq: 0,
             message: None,
@@ -74,7 +81,6 @@ impl Runtime {
     fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             running: self.running,
-            output_count: self.output_count,
             devices: self.devices.clone(),
             router_event: self.last_event,
             event_seq: self.event_seq,
@@ -108,7 +114,6 @@ impl Runtime {
 
     fn handle_request(&mut self, req: Request) {
         match req {
-            Request::Ping => {}
             Request::State => self.broadcast(),
             Request::Start => self.start_routing(),
             Request::Stop => self.stop_routing(),
@@ -172,6 +177,7 @@ impl Runtime {
     fn refresh_devices(&mut self) {
         match get_all_output_devices() {
             Ok(devices) => {
+                self.device_enum_failed = false;
                 if devices == self.devices {
                     return;
                 }
@@ -179,6 +185,9 @@ impl Runtime {
                 self.broadcast();
             }
             Err(e) => {
+                // 记下失败状态：路由启动时「找不到目标」需要区分
+                // 「真的没有勾选」与「根本没枚举成功」。
+                self.device_enum_failed = true;
                 log::error!("枚举输出设备失败: {e}");
             }
         }
@@ -189,6 +198,11 @@ impl Runtime {
         if self.running {
             self.stop_routing();
         }
+        // 构造路由配置要用「当前在线设备列表」，先刷新一次：
+        // 开机自启（auto_route）走的就是这条路径，那时设备列表还是空的，
+        // 不刷新就永远构造不出目标。列表没变化时 refresh_devices 不会广播，
+        // 所以常态下没有额外开销。
+        self.refresh_devices();
         let cfg = match self.build_router_config() {
             Ok(c) => c,
             Err(e) => {
@@ -242,30 +256,24 @@ impl Runtime {
     }
 
     /// 按共享配置构造路由配置。
+    ///
+    /// 与控制器侧共用 `app_core::router_config::build_router_config`，
+    /// 两边看到的语义完全一致（在线过滤、排除源设备、声道模式默认值）。
     fn build_router_config(&self) -> Result<RouterConfig> {
-        let cfg = self.config.handle().read().clone();
-
-        let source = cfg.source_device_id.clone();
-        if source.is_empty() {
-            bail!("尚未选择源设备");
+        let handle = self.config.handle();
+        let cfg = handle.read();
+        match router_config::resolve_router_config(&cfg, &self.devices) {
+            Ok(router_cfg) => Ok(router_cfg),
+            Err(RouterConfigError::NoSource) => bail!("尚未选择源设备"),
+            Err(RouterConfigError::NoTargets) => {
+                // 设备枚举失败时，「没有目标」只是表象：真实原因是枚举没成功，
+                // 不说清楚的话用户会误以为是自己没勾选输出设备。
+                if self.device_enum_failed {
+                    bail!("枚举输出设备失败，无法确认可用的输出设备");
+                }
+                bail!("请至少勾选一个输出设备");
+            }
         }
-        let targets: Vec<RouterTarget> = cfg
-            .outputs
-            .iter()
-            .filter(|o| o.enabled)
-            .map(|o| RouterTarget {
-                device_id: o.device_id.clone(),
-                channel_mode: ChannelMode::from_config(o.channel_mode.as_deref()),
-            })
-            .collect();
-        if targets.is_empty() {
-            bail!("请至少勾选一个输出设备");
-        }
-
-        Ok(RouterConfig {
-            source_device_id: Some(source),
-            targets,
-        })
     }
 }
 
@@ -330,5 +338,101 @@ fn device_watch_loop(cmd_tx: Sender<Command>) {
         if cmd_tx.send(Command::DevicesChanged).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_core::com_service::device::DeviceState;
+    use config::config::{ChannelMode, Output};
+
+    fn device(id: &str) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_string(),
+            friendly_name: id.to_string(),
+            state: DeviceState::Active,
+            channels: Some(2),
+            channel_mask: None,
+            is_default: false,
+        }
+    }
+
+    /// 造一个服务线程运行时：配置写在临时目录里。
+    fn runtime_with_config(
+        configure: impl FnOnce(&mut config::Config),
+    ) -> (Runtime, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let manager =
+            config::ConfigManager::load(Some(dir.path().to_path_buf())).expect("加载配置");
+        configure(&mut manager.handle().write());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(tx, StatePublisher::default(), manager);
+        (runtime, dir)
+    }
+
+    /// 服务线程侧必须与共享构造逻辑（也就是控制器侧用的那一个）完全一致。
+    #[test]
+    fn runtime_build_matches_shared_builder() {
+        let (mut runtime, _dir) = runtime_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![
+                Output {
+                    device_id: "live".to_string(),
+                    enabled: true,
+                    channel_mode: Some(ChannelMode::Swap),
+                },
+                Output {
+                    device_id: "off".to_string(),
+                    enabled: false,
+                    channel_mode: None,
+                },
+            ];
+        });
+        runtime.devices = vec![device("src"), device("live"), device("off")];
+
+        let resolved = runtime.build_router_config().expect("应当构造成功");
+
+        let cfg = runtime.config.handle().read().clone();
+        let shared = app_core::router_config::resolve_router_config(&cfg, &runtime.devices)
+            .expect("共享构造应当成功");
+
+        assert_eq!(
+            resolved, shared,
+            "服务线程侧必须与共享构造逻辑产出完全一致的 RouterConfig"
+        );
+        assert_eq!(resolved.targets.len(), 1, "未勾选的输出不参与");
+        assert_eq!(resolved.targets[0].device_id, "live");
+        assert_eq!(resolved.targets[0].channel_mode, ChannelMode::Swap);
+    }
+
+    /// 服务线程的错误文案保持原样（中文，尚未走 i18n）。
+    #[test]
+    fn runtime_build_reports_errors_in_chinese() {
+        let (runtime, _dir) = runtime_with_config(|cfg| {
+            cfg.source_device_id = String::new();
+            cfg.outputs = vec![Output {
+                device_id: "live".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        let err = runtime.build_router_config().expect_err("应当失败");
+        assert_eq!(err.to_string(), "尚未选择源设备");
+
+        let (runtime, _dir) = runtime_with_config(|cfg| {
+            cfg.source_device_id = "src".to_string();
+            cfg.outputs = vec![Output {
+                device_id: "live".to_string(),
+                enabled: true,
+                channel_mode: None,
+            }];
+        });
+        let err = runtime.build_router_config().expect_err("应当失败");
+        assert_eq!(
+            err.to_string(),
+            "请至少勾选一个输出设备",
+            "勾选的设备都不在线时属于「没有目标」，而不是「没有源设备」"
+        );
     }
 }

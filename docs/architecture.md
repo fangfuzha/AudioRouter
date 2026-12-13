@@ -1,6 +1,6 @@
 # 架构：单进程多线程
 
-> 对应 AGENTS.md 的 `Architecture Map` 与 `Current Status (2026-11-18)`。
+> 对应 AGENTS.md 的 `Architecture Map`（原 `Current Status (2026-11-18)` 一节已随 2026-12-11 精简删除）。
 > 原则性的约束见 [invariants.md](invariants.md)。
 
 ## 全局视图
@@ -118,8 +118,8 @@ Event-driven rework of the WinUI frontend:
   window rect in `HKCU\Software\AudioRouter\WindowPlacement`; the GUI saves
   on `WM_EXITSIZEMOVE` and restores on startup (clamped to the virtual
   screen).
-- `audio_core::Router::subscribe()` added so the GUI can block on router
-  events instead of polling `poll_events()`.
+- `audio_core::Router::subscribe()` lets the GUI block on router events
+  instead of polling on a timer.
 
 ## 历史包袱：命名管道上不能留挂起的阻塞读
 

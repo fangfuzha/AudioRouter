@@ -31,18 +31,18 @@ DLL 就地在 exe 旁边，`.pri` 缺失则**窗口创建失败后静默退出**
 
 | 模式 | 开关 | 安装包内容 | 运行时来源 |
 |---|---|---|---|
-| 自包含（默认发布形态） | 默认 | exe + 27 DLL + 4 `.pri` + 86 语言目录 + `Microsoft.UI.Xaml/`（staging 约 62 MB，装包 16 MB） | 随包发布 |
-| 框架依赖 | `cargo build --features framework-dependent` | exe + `Microsoft.WindowsAppRuntime.Bootstrap.dll` + `resources.pri`（装包 4 MB） | 系统上已安装的 WindowsAppRuntime 包；缺失时 bootstrapper 弹官方快速安装界面 |
+| 自包含（默认发布形态） | 默认 | exe + 运行时 DLL/`.pri` + 语言目录 + `Microsoft.UI.Xaml/`（清单 118 个条目，staging 约 62 MB，装包 16.6 MB） | 随包发布 |
+| 框架依赖 | `cargo build --features framework-dependent` | 只有 exe（装包约 4 MB） | 系统上已安装的 WindowsAppRuntime 包；缺失时 reactor 自己弹提示框引导用户去下载安装 |
 
 **两个包都作为 Release 资源发布**（`AudioRouter-Setup-<ver>-x64.exe` 自包含、
 `AudioRouter-Setup-<ver>-x64-fd.exe` 框架依赖），用户自己选。二者 **AppId 相同、
 互斥覆盖**：装了一个再装另一个会替换掉前者，不会并存。
 
 - 模式由 cargo feature `audiorouter/framework-dependent` 决定：
-  `audiorouter/build.rs` 读 `CARGO_FEATURE_FRAMEWORK_DEPENDENT` 切换
-  `as_framework_dependent()` / `as_self_contained()`；
-  `audiorouter/src/main.rs` 在建任何 XAML 对象之前调
-  `windows_reactor::bootstrap()`。
+  `audiorouter/build.rs` 读 `CARGO_FEATURE_FRAMEWORK_DEPENDENT`，只有自包含
+  模式才调 `windows_reactor_setup::as_self_contained()`（它同时把运行时拷进
+  `target/<profile>/` 并把 `app.manifest` 嵌进 exe）。框架依赖模式不调任何
+  setup 函数 —— reactor 运行时自己判断要不要挂框架包。
 - **打包脚本会校验模式与 exe 实际形态一致**：自包含的 exe 内嵌了
   `app.manifest`（含 `asmv3:file`），框架依赖的没有；不一致直接 `exit 1`。
 - 框架依赖模式的安装包只有几 MB，但**要求系统已装（或愿意装）Windows
@@ -68,21 +68,21 @@ DLL 就地在 exe 旁边，`.pri` 缺失则**窗口创建失败后静默退出**
 
 ## WindowsAppRuntime 版本
 
-- 版本号在 `installer/runtime-version.txt`，当前是 **2.3.1** —— 与上游
-  `windows-reactor-setup` 的 pin 一致，**不要单独抬版本**。
+- 版本号在 `installer/runtime-version.txt`，当前是 **2.6.4** —— 与上游
+  `windows-reactor-setup` 0.101.0 的 `RUNTIME_VER` 一致，**不要单独抬版本**。
 - **为什么必须保持一致**：四样东西按同一个版本生成，缺一不可：
-  1. exe 内嵌的 `app.manifest`（上游 pin 里的 WinAppSDK 2.3.5 package fragment）；
-  2. Rust 侧 WinRT 绑定（`windows-reactor` 同一 pin 生成的元数据）；
+  1. exe 内嵌的 `app.manifest`（上游 0.101.0 的 WinAppSDK 2.6.4 package fragment）；
+  2. Rust 侧 WinRT 绑定（`windows-reactor` 0.101.0 生成的元数据）；
   3. `build.rs` 里 `as_self_contained()` 拷进 `target/<profile>/` 的运行时
-     （上游硬编码 `RUNTIME_VER = "2.3.1"`）；
+     （上游硬编码 `RUNTIME_VER = "2.6.4"`）；
   4. 打包脚本抽取的运行时（`installer/runtime-version.txt`）。
 
   只抬第 4 个，会让 `cargo run` 用的运行时和发给用户的运行时变成两套；
   而且新版本独有的 WinRT 类既不在 manifest 里、也不在 Rust 绑定里，
   调用会**静默失败** —— 要等哪天真用上新 API 才炸。
-- **升级的正确姿势（整套一起升）**：先升 `windows-rs` pin（绑定与
-  app.manifest 一起重新生成）→ 再改 `installer/runtime-version.txt` →
-  跑打包脚本验证。
+- **升级的正确姿势（整套一起升）**：先升 `windows-reactor` /
+  `windows-reactor-setup` 的 crates.io 版本（绑定与 app.manifest 一起重新
+  生成）→ 再改 `installer/runtime-version.txt` → 跑打包脚本验证。
 - 打包脚本有版本一致性护栏：从上游 crate 源码里读 `RUNTIME_VER`，与
   `installer/runtime-version.txt` 不一致就打印警告（只警告不阻断）。
 - 查最新版本：flat container API
@@ -92,12 +92,13 @@ DLL 就地在 exe 旁边，`.pri` 缺失则**窗口创建失败后静默退出**
   - `required` 段（运行时 DLL / `.pri` / `Microsoft.UI.Xaml/`）**缺一个就
     打包失败**；
   - `optional` 段（语言资源目录）缺失只给提示，不同版本收录的语言不一样。
-- 已知事实：**2.6.5（nuget 上最新稳定版）实测能跑** —— 清单 118 个条目
-  全部命中，干净安装后主页与设置页都完整渲染（UIA：主页 44 个后代元素、
-  设置页 61 个），设备列表正常。但它是"错位可用"，**不是推荐状态**。
-- **框架依赖模式不用管版本**：bootstrapper 只负责"确保框架已安装"，
-  之后系统上的 `Microsoft.WindowsAppRuntime.2` 包由 Windows Update /
-  Store 自动更新到最新的 2.x（本机实测是 2.6.5.0）。
+- 已知事实：打包脚本在 0.101 迁移后按 **2.6.4** 跑通 —— 清单 118 个条目
+  全部命中（staging 32 个文件 + 87 个目录），自包含安装包 16.6 MB、
+  框架依赖安装包 3.9 MB，两个变体的 exe 都实测能启动并完整渲染首页与
+  设置页。
+- **框架依赖模式不用管版本**：reactor 运行时把 `Microsoft.WindowsAppRuntime.2`
+  包挂到当前进程上，之后系统上的该包由 Windows Update / Store 自动更新到
+  最新的 2.x（本机实测是 2.6.5.0）。
 
 ## 前置条件
 
@@ -111,7 +112,7 @@ DLL 就地在 exe 旁边，`.pri` 缺失则**窗口创建失败后静默退出**
 - 自包含部署：目标电脑无需安装 Windows App SDK 运行时
 - 开始菜单快捷方式
 - 可选桌面快捷方式
-- 一键卸载（控制面板 / 设置中）
+- 一键卸载（控制面板 / 设置中），卸载时可选择删除本程序产生的用户数据（设置、日志、缓存、窗口位置、开机自启注册表项）
 - 支持中文 / 英文双语安装向导
 
 ## 打包命令
