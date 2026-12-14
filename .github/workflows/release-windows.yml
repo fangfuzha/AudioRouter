@@ -53,7 +53,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # 浅克隆即可：tag 推送时 checkout 直接落在 tag 的 commit 上，
           # 不需要拉全量历史
@@ -146,7 +146,7 @@ jobs:
       # 缓存 Inno Setup 安装目录，避免每次 choco install（约省 30-60s）
       - name: Cache Inno Setup
         id: cache-inno
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:\Program Files (x86)\Inno Setup 6
           key: innosetup-6-v1
@@ -173,7 +173,7 @@ jobs:
       # 打包脚本会自己下载并校验运行时（约 159MB 的 nupkg），缓存一下省得每次重下。
       # 缓存目录与上游 windows-reactor-setup 用的是同一个，已有的包直接复用。
       - name: Cache WindowsAppRuntime runtime package
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             C:\Users\runneradmin\AppData\Local\windows-reactor-setup\temp
@@ -287,7 +287,7 @@ jobs:
           }
 
       - name: Upload framework-dependent installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: audiorouter-framework-dependent-installer
@@ -298,7 +298,7 @@ jobs:
       # 构建失败时上传日志和中间产物便于排查
       - name: Upload artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-logs-${{ env.RELEASE_TAG || 'untagged' }}
           path: |
