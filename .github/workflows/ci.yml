@@ -7,7 +7,7 @@ on:
 
 # 同一分支的重复 push / PR 更新只保留最新一次，避免重复占用 runner
 concurrency:
-  group: ci-${github.workflow}-${github.ref}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
